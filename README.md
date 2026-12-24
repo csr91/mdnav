@@ -6,6 +6,7 @@ Workspace de terminal para el día a día del desarrollador: explorá y editá t
 - **Preview**: código de cualquier lenguaje con syntax highlighting, Markdown renderizado con índice, links y diagramas Mermaid.
 - **Studio HTTP** (`:@http`): cliente de APIs con collections [OpenCollection](https://www.opencollection.com/) versionables en git, environments, secretos en `.env`.
 - **Studio SQL** (`:@sql`): conexiones y queries guardadas para SQLite, PostgreSQL y MySQL, con resultados paginados, TLS y explorador de tablas y columnas.
+- **Studio KeePass** (`:@kp`): abre una base `.kdbx` en solo lectura, con búsqueda y copia de claves al portapapeles con borrado automático.
 - **Git**: estado en el árbol y status, diff, commit, push, branches y stash desde la paleta.
 - **Compartir** (`mdnav share`): links efímeros para logs, JSON, CSV, diffs o texto.
 
@@ -99,7 +100,7 @@ El preview muestra la ruta del archivo actual en el titulo y metadata breve en l
 
 Presioná `:` para abrir y escribí el comando. La paleta chica prioriza tus comandos recientes y muestra sugerencias por prefijo mientras tipeás; tambien entiende algunas intenciones (`buscar`, `copiar`, `indice`, `recientes`). Usá `:@commands` para abrir el catálogo grande agrupado por secciones, con todos los comandos y su descripción.
 
-`:q` `:files` `:find` `:grep` `:marks` `:recent` `:create` `:git` `:@http` `:@sql` `:@jsonviewer` `:select` `:edit` `:rename` `:move` `:copy` `:delete` `:copypath` `:goto` `:toc` `:mermaid` `:fullscreen` `:bookmark` `:bookmarks` `:gitinfo` `:split1..5` `:sort` `:treeinfo` `:undo` `:@commands`
+`:q` `:files` `:find` `:grep` `:marks` `:recent` `:create` `:git` `:@http` `:@sql` `:@kp` `:@jsonviewer` `:select` `:edit` `:rename` `:move` `:copy` `:delete` `:copypath` `:goto` `:toc` `:mermaid` `:fullscreen` `:bookmark` `:bookmarks` `:gitinfo` `:split1..5` `:sort` `:treeinfo` `:undo` `:@commands`
 
 `:recent` abre los ultimos archivos visitados. `:marks` abre un popup filtrable con los bookmarks guardados. `:find` mantiene resaltada la ultima busqueda en el preview hasta abrir otro archivo o limpiar la busqueda. `:grep` busca texto en los archivos visibles del arbol y salta al resultado elegido.
 
@@ -249,6 +250,38 @@ Cada ejecución corre una sola sentencia y abre su propia conexión. Un `SELECT`
 Las consultas salen en un thread aparte: la UI no se congela. Mientras una corre, `x` en el resultado la cancela según el motor: SQLite la interrumpe directamente, PostgreSQL manda el pedido de cancelación del protocolo por una conexión aparte y MySQL abre otra conexión y ejecuta `KILL QUERY` sobre la de la consulta, así que el usuario necesita permiso para hacerlo. Si la conexión todavía no terminó de abrirse, `x` no hace nada. `Esc` sale del estudio abandonándola.
 
 **Fuera de alcance por ahora:** otros motores además de SQLite, PostgreSQL y MySQL, cambiar el motor de una conexión desde el estudio, schemas de PostgreSQL fuera de `public` en `Tablas` y recargar `Tablas` sin salir del estudio.
+
+## Studio KeePass
+
+`Enter` sobre un archivo `.kdbx` del árbol abre el estudio y pide la clave maestra. `:@kp` hace lo mismo con el `.kdbx` bajo el cursor o, si no hay uno, con la última base que se abrió. Los `.kdbx` se ven en el árbol también en modo solo Markdown.
+
+La base se abre en **solo lectura**: el estudio no crea, edita ni guarda nada.
+
+| Tecla | Acción |
+|-------|--------|
+| `j` / `k` o `↑` / `↓` | mover |
+| `Enter` | abrir o cerrar un grupo |
+| `l` / `h` o `→` / `←` | abrir un grupo / cerrarlo o subir al grupo que lo contiene |
+| `/` | buscar por título, usuario, URL, notas y tags |
+| `p` | copiar la clave |
+| `u` / `w` | copiar el usuario / la URL |
+| `v` | mostrar u ocultar la clave de la entrada elegida |
+| `PageDown` / `PageUp` | desplazar el detalle |
+| `Shift+L` | bloquear: vuelve a pedir la clave maestra |
+| `Esc` | limpiar la búsqueda o cerrar el estudio |
+
+**Qué se cuida:**
+
+- La clave maestra no se guarda: vive solo mientras se escribe y se borra de memoria al usarla. En la configuración queda únicamente la ruta de la última base.
+- Las claves y los campos protegidos se ven como `••••••••` hasta apretar `v`, y se vuelven a ocultar al mover el cursor.
+- La búsqueda no mira claves ni campos protegidos, y saltea la papelera.
+- Una clave copiada se borra del portapapeles a los 15 segundos, solo si el portapapeles todavía la tiene. Al salir de mdnav se borra en el momento.
+- El estudio se bloquea solo a los 5 minutos sin tocar una tecla, y al cerrarlo.
+- El contenido de la base no pasa por el preview ni por `mdnav share`.
+
+En Wayland el portapapeles usa `wl-copy` (paquete `wl-clipboard`), que además marca la clave como sensible para los gestores de portapapeles.
+
+**Fuera de alcance por ahora:** crear o editar entradas, bases que se abren con archivo de clave o YubiKey, códigos TOTP y adjuntos.
 
 ## Settings
 

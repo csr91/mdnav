@@ -27,3 +27,9 @@ postgres_rustls = { version = "=0.1.5", features = ["runtime"] }
 rustls-native-certs = "0.8.5"
 rustls = "0.23.46"
 tokio-rustls = { version = "=0.26.4", default-features = false }
+keepass = "0.18"
+zeroize = "1"
+
+[dev-dependencies]
+# Writing a .kdbx is only needed to build fixtures for the tests.
+keepass = { version = "0.18", features = ["save_kdbx4"] }

@@ -39,6 +39,7 @@
 - [x] Editor de environments en el estudio HTTP (`e` o `:@http env`): crear, renombrar, duplicar, borrar y editar variables, con secretos en `.env`
 - [x] Estudio SQL `:@sql` con SQLite, PostgreSQL y MySQL: conexiones con entornos y secretos en `.env`, queries guardadas, resultados paginados, cancelacion por motor, TLS (con `sslinsecure=true` para certificados propios) y explorador de tablas y columnas
 - [x] Formulario de conexion en `:@sql` (`c`, `e`, `Shift+E`): campos por dato, clave oculta, secreto por defecto, pegar un connection string y probar la conexion antes de guardar
+- [x] Estudio KeePass `:@kp`: bases `.kdbx` en solo lectura, clave maestra sin guardar, busqueda, claves ocultas, copia con borrado automatico del portapapeles y bloqueo por inactividad
 - [x] JSON Viewer (`:@jsonviewer`): pegar o abrir un `.json` y formatearlo
 - [x] `mdnav share`: links efimeros desde archivo, stdin o portapapeles, con tipo log, csv, json, diff o texto
 

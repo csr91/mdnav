@@ -2,6 +2,7 @@ mod app;
 mod config;
 mod docs;
 mod http;
+mod keepass_studio;
 mod markdown;
 mod postman;
 mod share;
@@ -300,11 +301,12 @@ fn run(
     while app.running {
         app.poll_http();
         app.poll_sql();
+        app.poll_kp();
         terminal.draw(|frame| ui::render(frame, &app))?;
 
         // Tick faster while a request is on the wire so the spinner moves and
         // the response shows up as soon as it lands.
-        let tick = if app.http_busy() || app.sql_busy() {
+        let tick = if app.http_busy() || app.sql_busy() || app.kp_busy() {
             Duration::from_millis(100)
         } else {
             Duration::from_millis(500)
@@ -323,6 +325,9 @@ fn run(
         }
     }
 
+    // Nothing can clear the clipboard once mdnav is gone, so a password
+    // still waiting there is removed on the way out.
+    app.kp.shutdown();
     Ok(app)
 }
 

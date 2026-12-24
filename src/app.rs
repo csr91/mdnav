@@ -13,10 +13,11 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use crate::{
     config::{config_path, trash_dir, AppConfig, TreeInfoMode, TreeSortMode},
     docs::{
-        collect_dir_tree, collect_markdown_tree, copy_path, has_subdirs, move_path,
-        parent_dir_if_within, DocItem,
+        collect_dir_tree, collect_markdown_tree, copy_path, has_subdirs, is_keepass_file,
+        move_path, parent_dir_if_within, DocItem,
     },
     http::{self, HttpResponse},
+    keepass_studio::{KpOutcome, KpStudio},
     markdown::{
         load_preview, mermaid_terminal_canvas, MermaidBlock, MermaidCanvas, PreviewDocument,
     },
@@ -326,6 +327,7 @@ pub struct App {
     pub http: HttpState,
     pub studio: studio::HttpStudio,
     pub sql: SqlStudio,
+    pub kp: KpStudio,
 }
 
 impl App {
@@ -433,6 +435,7 @@ impl App {
             http: HttpState::default(),
             studio: studio::HttpStudio::default(),
             sql: SqlStudio::default(),
+            kp: KpStudio::default(),
         };
         app.rebuild_tree_info_cache();
         app.refresh_git_status_cache();
@@ -456,6 +459,11 @@ impl App {
 
         if self.sql.active {
             return self.handle_sql_key(key);
+        }
+
+        if self.kp.active {
+            self.handle_kp_key(key);
+            return Ok(());
         }
 
         if self.selection.is_some() {
@@ -1976,6 +1984,12 @@ impl App {
     }
 
     fn open_file(&mut self, path: PathBuf) -> Result<()> {
+        // A KeePass database is binary and encrypted: it never goes through
+        // the preview, it opens its own studio.
+        if is_keepass_file(&path) {
+            self.open_kp(&path);
+            return Ok(());
+        }
         self.json_viewer_active = false;
         self.status = format!("Opening {}...", self.relative_label(&path));
         self.preview = load_preview(&path)?;
@@ -2288,6 +2302,7 @@ impl App {
             ("@commands", "ver la lista completa de comandos"),
             ("@http", "abrir el estudio HTTP"),
             ("@jsonviewer", "abrir JSON Viewer"),
+            ("@kp", "abrir una base KeePass (.kdbx)"),
             ("@sql", "abrir el estudio SQL"),
             ("copy", "copiar archivo a otro directorio"),
             (
@@ -2389,6 +2404,7 @@ impl App {
             ("Git", vec![("git", "ejecutar comandos git")]),
             ("HTTP", vec![("@http", "abrir el estudio HTTP")]),
             ("SQL", vec![("@sql", "abrir el estudio SQL")]),
+            ("KeePass", vec![("@kp", "abrir una base KeePass (.kdbx)")]),
         ]
     }
 
@@ -2536,6 +2552,7 @@ impl App {
             "@http" => self.open_http_studio(false)?,
             "@jsonviewer" => self.toggle_json_viewer()?,
             "@sql" => self.open_sql_studio()?,
+            "@kp" => self.open_kp_studio(),
             "select" => self.toggle_selection_mode(),
             "edit" => self.edit_target_in_nano()?,
             "rename" => self.open_rename()?,
@@ -3237,6 +3254,54 @@ Elegi un environment con e en el estudio, o con :@http env.",
     }
 
     // ── SQL studio ───────────────────────────────────────────────────────────
+
+    /// `:@kp`: opens the `.kdbx` under the cursor, or else the last one used.
+    fn open_kp_studio(&mut self) {
+        let selected = self
+            .selected_item_path()
+            .filter(|path| is_keepass_file(path));
+        let last = Some(PathBuf::from(&self.config.keepass_last_db))
+            .filter(|path| !self.config.keepass_last_db.is_empty() && path.is_file());
+        match selected.or(last) {
+            Some(path) => self.open_kp(&path),
+            None => {
+                self.status = String::from("Parate sobre un archivo .kdbx y abrilo con Enter");
+            }
+        }
+    }
+
+    fn open_kp(&mut self, path: &Path) {
+        self.json_viewer_active = false;
+        self.overlay = Overlay::None;
+        self.kp.open(path);
+        let shown = path.display().to_string();
+        if self.config.keepass_last_db != shown {
+            self.config.keepass_last_db = shown;
+            let _ = self.config.save();
+        }
+        self.status = format!("KeePass: clave maestra de {}", self.kp.file_name());
+    }
+
+    fn handle_kp_key(&mut self, key: KeyEvent) {
+        match self.kp.handle_key(key) {
+            // The status is drawn inside the studio: drop a stale one.
+            KpOutcome::Stay => self.status.clear(),
+            KpOutcome::Status(status) => self.status = status,
+            KpOutcome::Closed => self.status = String::from("KeePass cerrado"),
+        }
+    }
+
+    /// Runs the KeePass timers: the decrypt in flight, the clipboard
+    /// countdown and the auto-lock.
+    pub fn poll_kp(&mut self) {
+        if let Some(status) = self.kp.poll() {
+            self.status = status;
+        }
+    }
+
+    pub fn kp_busy(&self) -> bool {
+        self.kp.busy()
+    }
 
     fn open_sql_studio(&mut self) -> Result<()> {
         let dir = sql_studio::connections_dir(&self.config.sql_connections_dir)?;
@@ -6319,6 +6384,7 @@ fn palette_aliases(name: &str) -> &'static [&'static str] {
         "@http" => &["postman", "bruno", "api", "request", "rest"],
         "@jsonviewer" => &["visor", "formatear json"],
         "@sql" => &["database", "db", "base de datos", "conexiones", "query"],
+        "@kp" => &["keepass", "kdbx", "claves", "passwords", "contraseñas"],
         "toc" => &["indice", "índice", "headings", "tabla"],
         "recent" => &["recientes", "historial", "ultimos", "últimos"],
         "@commands" => &["ayuda", "comandos", "help"],

@@ -70,6 +70,8 @@ pub struct AppConfig {
     pub sql_connections_dir: String,
     /// Active SQL environment per connection, keyed by the connection root.
     pub sql_environments: BTreeMap<String, String>,
+    /// Last `.kdbx` opened in `:@kp`. Only the path: never a password.
+    pub keepass_last_db: String,
 }
 
 /// How many recent commands the palette keeps and shows by default.
@@ -94,6 +96,7 @@ impl Default for AppConfig {
             http_collections_dir: String::new(),
             sql_connections_dir: String::new(),
             sql_environments: BTreeMap::new(),
+            keepass_last_db: String::new(),
         }
     }
 }

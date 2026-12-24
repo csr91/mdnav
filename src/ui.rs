@@ -15,6 +15,7 @@ use crate::{
     },
     config::{config_path, TreeInfoMode},
     http::{self, HttpResponse},
+    keepass_studio::{KpRowKind, KpStudio},
     sql::QueryResult,
     sql_form::{SqlConnForm, SqlFormTest},
     sql_studio::{SqlFocus, SqlPromptKind, SqlRow},
@@ -34,6 +35,8 @@ pub fn render(frame: &mut Frame, app: &App) {
         render_http_studio(frame, areas[0], app);
     } else if app.sql.active {
         render_sql_studio(frame, areas[0], app);
+    } else if app.kp.active {
+        render_kp_studio(frame, areas[0], &app.kp, &app.status);
     } else if app.json_viewer_active {
         render_json_viewer(frame, areas[0], app);
     } else if app.fullscreen == FullscreenPanel::Tree {
@@ -109,6 +112,14 @@ pub fn render(frame: &mut Frame, app: &App) {
         };
         Paragraph::new(Line::from(Span::styled(
             text,
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .block(Block::default().borders(Borders::TOP))
+    } else if app.kp.active {
+        Paragraph::new(Line::from(Span::styled(
+            app.kp.footer(),
             Style::default()
                 .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),
@@ -293,6 +304,9 @@ fn mode_label(app: &App) -> (&'static str, Color) {
             }
             if app.sql.active {
                 return ("SQL", Color::Green);
+            }
+            if app.kp.active {
+                return ("KEEPASS", Color::Green);
             }
             if app.json_viewer_active {
                 return ("JSON", Color::Green);
@@ -1480,6 +1494,190 @@ fn render_sql_tree(frame: &mut Frame, area: Rect, app: &App) {
         .collect();
 
     frame.render_widget(List::new(items), inner);
+}
+
+fn render_kp_studio(frame: &mut Frame, area: Rect, kp: &KpStudio, status: &str) {
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(40), Constraint::Min(20)])
+        .split(area);
+
+    render_kp_tree(frame, columns[0], kp);
+    render_kp_detail(frame, columns[1], kp, status);
+
+    if kp.unlock.is_some() || kp.opening.is_some() {
+        render_kp_unlock_popup(frame, kp);
+    }
+}
+
+fn render_kp_tree(frame: &mut Frame, area: Rect, kp: &KpStudio) {
+    let title = if kp.filter.is_empty() {
+        format!(" KeePass · {} ", kp.file_name())
+    } else {
+        format!(" KeePass · buscar: {} ", kp.filter)
+    };
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(border_style(true));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let rows = kp.rows();
+    if rows.is_empty() {
+        let text = if !kp.is_unlocked() {
+            "Base bloqueada."
+        } else if kp.filter.is_empty() {
+            "La base no tiene entradas."
+        } else {
+            "Sin resultados."
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                text,
+                Style::default().fg(Color::DarkGray),
+            )))
+            .wrap(Wrap { trim: false }),
+            inner,
+        );
+        return;
+    }
+
+    let items: Vec<ListItem> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let indent = "  ".repeat(row.depth);
+            let (text, mut style) = match row.kind {
+                KpRowKind::Group { expanded, .. } => {
+                    let marker = if expanded { "▾" } else { "▸" };
+                    (
+                        format!("{indent}{marker} {}", row.label),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                }
+                KpRowKind::Entry { .. } => (
+                    format!("{indent}  {}", row.label),
+                    Style::default().fg(Color::White),
+                ),
+            };
+            let mut hint_style = Style::default().fg(Color::DarkGray);
+            if index == kp.cursor {
+                style = style.bg(Color::DarkGray);
+                hint_style = Style::default().fg(Color::Gray).bg(Color::DarkGray);
+            }
+            let mut spans = vec![Span::styled(text, style)];
+            if !row.hint.is_empty() {
+                spans.push(Span::styled(format!("  {}", row.hint), hint_style));
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+
+    // The state only keeps the selected row in view on long databases.
+    let mut state = ListState::default().with_selected(Some(kp.cursor));
+    frame.render_stateful_widget(List::new(items), inner, &mut state);
+}
+
+/// The footer is taken by the key hints, so the last status ("Clave
+/// copiada...", "Copiado: usuario") sits on the bottom edge of this panel.
+fn render_kp_detail(frame: &mut Frame, area: Rect, kp: &KpStudio, status: &str) {
+    let mut block = Block::default()
+        .title(" Detalle ")
+        .borders(Borders::ALL)
+        .border_style(border_style(false));
+    if !status.is_empty() {
+        block = block.title_bottom(Span::styled(
+            format!(" {status} "),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let detail = kp.detail();
+    let label_width = detail
+        .iter()
+        .map(|line| line.label.chars().count())
+        .max()
+        .unwrap_or(0);
+    let lines: Vec<Line> = detail
+        .into_iter()
+        .map(|line| {
+            let value_style = if line.secret {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            Line::from(vec![
+                Span::styled(
+                    format!("{:<label_width$}  ", line.label),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(line.value, value_style),
+            ])
+        })
+        .collect();
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((kp.detail_scroll, 0)),
+        inner,
+    );
+}
+
+/// The master-password prompt. Shows one dot per character typed, never the
+/// text, and turns into a spinner while the database is being decrypted.
+fn render_kp_unlock_popup(frame: &mut Frame, kp: &KpStudio) {
+    let area = frame.area();
+    let width = 64.min(area.width.saturating_sub(4)).max(20);
+    let height = 6.min(area.height.saturating_sub(2));
+    let popup_area = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup_area);
+    let block = Block::default()
+        .title(" KeePass ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Green));
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!("Clave maestra de {}", kp.file_name()),
+            Style::default().fg(Color::Gray),
+        )),
+        Line::from(""),
+    ];
+    if let Some(opening) = kp.opening.as_ref() {
+        let elapsed = opening.started.elapsed();
+        let spinner = SPINNER[(elapsed.as_millis() / 100) as usize % SPINNER.len()];
+        lines.push(Line::from(Span::styled(
+            format!("{spinner} Abriendo..."),
+            Style::default().fg(Color::Yellow),
+        )));
+    } else if let Some(unlock) = kp.unlock.as_ref() {
+        let dots = unlock
+            .typed_chars()
+            .min(usize::from(inner.width.saturating_sub(2)));
+        lines.push(Line::from(vec![
+            Span::styled("•".repeat(dots), Style::default().fg(Color::White)),
+            Span::styled("█", Style::default().fg(Color::Green)),
+        ]));
+        if let Some(error) = unlock.error.as_ref() {
+            lines.push(Line::from(Span::styled(
+                error.clone(),
+                Style::default().fg(Color::Red),
+            )));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 fn render_sql_query_field(frame: &mut Frame, area: Rect, app: &App) {
