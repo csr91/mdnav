@@ -39,6 +39,8 @@ pub const AUTO_LOCK_AFTER: Duration = Duration::from_secs(300);
 const MAX_PASSWORD_CHARS: usize = 256;
 /// Deeper nesting than this is treated as a malformed file and not walked.
 const MAX_GROUP_DEPTH: usize = 64;
+/// Tree width step used until the user picks one with `Shift+1..5`.
+const DEFAULT_SPLIT_LEVEL: u8 = 4;
 /// What a hidden value looks like. Fixed width, so it does not leak the length.
 pub const MASK: &str = "••••••••";
 
@@ -65,6 +67,14 @@ pub struct KpDetailLine {
     pub label: String,
     pub value: String,
     pub secret: bool,
+}
+
+/// Which panel takes the movement keys, as in the file browser.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum KpFocus {
+    #[default]
+    Tree,
+    Detail,
 }
 
 /// What a key press did, for the caller to reflect in the status bar.
@@ -131,6 +141,11 @@ pub struct KpStudio {
     /// Show the protected values of the selected entry. Reset on every move.
     pub reveal: bool,
     pub detail_scroll: u16,
+    pub focus: KpFocus,
+    /// Show only the focused panel (`Shift+0`). It follows the focus.
+    pub fullscreen: bool,
+    /// Width of the tree panel, 1 to 5 (`Shift+1..5`). 0 means not chosen.
+    split_level: u8,
     clipboard: Option<PendingClear>,
     last_activity: Option<Instant>,
 }
@@ -178,8 +193,18 @@ impl KpStudio {
         self.filtering = false;
         self.reveal = false;
         self.detail_scroll = 0;
+        self.focus = KpFocus::Tree;
         self.opening = None;
         self.unlock = None;
+    }
+
+    /// The tree width step, with the same meaning as in the file browser.
+    pub fn split_level(&self) -> u8 {
+        if self.split_level == 0 {
+            DEFAULT_SPLIT_LEVEL
+        } else {
+            self.split_level
+        }
     }
 
     pub fn is_unlocked(&self) -> bool {
@@ -419,22 +444,17 @@ impl KpStudio {
                 self.close();
                 KpOutcome::Closed
             }
-            KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
-            KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
-            KeyCode::Home => self.move_cursor(isize::MIN),
-            KeyCode::End => self.move_cursor(isize::MAX),
-            KeyCode::PageDown => {
-                self.detail_scroll = self.detail_scroll.saturating_add(5);
-                KpOutcome::Stay
-            }
-            KeyCode::PageUp => {
-                self.detail_scroll = self.detail_scroll.saturating_sub(5);
-                KpOutcome::Stay
-            }
-            KeyCode::Enter => self.activate_row(),
-            KeyCode::Char('l') | KeyCode::Right => self.set_expanded(true),
-            KeyCode::Char('h') | KeyCode::Left => self.collapse_or_parent(),
+            KeyCode::Tab | KeyCode::BackTab => self.toggle_focus(),
+            KeyCode::Char(')') => self.toggle_fullscreen(),
+            KeyCode::Char('!') => self.set_split_level(1),
+            KeyCode::Char('@') => self.set_split_level(2),
+            KeyCode::Char('#') => self.set_split_level(3),
+            KeyCode::Char('$') => self.set_split_level(4),
+            KeyCode::Char('%') => self.set_split_level(5),
+            KeyCode::PageDown => self.scroll_detail(5),
+            KeyCode::PageUp => self.scroll_detail(-5),
             KeyCode::Char('/') => {
+                self.focus = KpFocus::Tree;
                 self.filtering = true;
                 KpOutcome::Status(String::from("Buscar: escribi y Enter"))
             }
@@ -446,8 +466,68 @@ impl KpStudio {
                 self.lock();
                 KpOutcome::Status(String::from("KeePass bloqueado"))
             }
+            _ => match self.focus {
+                KpFocus::Tree => self.handle_tree_key(key),
+                KpFocus::Detail => self.handle_detail_key(key),
+            },
+        }
+    }
+
+    /// Movement while the tree has the focus.
+    fn handle_tree_key(&mut self, key: KeyEvent) -> KpOutcome {
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
+            KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
+            KeyCode::Home => self.move_cursor(isize::MIN),
+            KeyCode::End => self.move_cursor(isize::MAX),
+            KeyCode::Enter => self.activate_row(),
+            KeyCode::Char('l') | KeyCode::Right => self.set_expanded(true),
+            KeyCode::Char('h') | KeyCode::Left => self.collapse_or_parent(),
             _ => KpOutcome::Stay,
         }
+    }
+
+    /// Movement while the detail has the focus: the same keys scroll it and
+    /// the selected entry stays put.
+    fn handle_detail_key(&mut self, key: KeyEvent) -> KpOutcome {
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => self.scroll_detail(1),
+            KeyCode::Char('k') | KeyCode::Up => self.scroll_detail(-1),
+            KeyCode::Home => self.scroll_detail(i16::MIN),
+            KeyCode::End => self.scroll_detail(i16::MAX),
+            _ => KpOutcome::Stay,
+        }
+    }
+
+    fn scroll_detail(&mut self, delta: i16) -> KpOutcome {
+        let last = u16::try_from(self.detail().len().saturating_sub(1)).unwrap_or(u16::MAX);
+        self.detail_scroll = self.detail_scroll.saturating_add_signed(delta).min(last);
+        KpOutcome::Stay
+    }
+
+    fn toggle_focus(&mut self) -> KpOutcome {
+        self.focus = match self.focus {
+            KpFocus::Tree => KpFocus::Detail,
+            KpFocus::Detail => KpFocus::Tree,
+        };
+        KpOutcome::Status(String::from(match self.focus {
+            KpFocus::Tree => "Foco: arbol",
+            KpFocus::Detail => "Foco: detalle",
+        }))
+    }
+
+    fn toggle_fullscreen(&mut self) -> KpOutcome {
+        self.fullscreen = !self.fullscreen;
+        KpOutcome::Status(String::from(match (self.fullscreen, self.focus) {
+            (false, _) => "Pantalla completa desactivada",
+            (true, KpFocus::Tree) => "Pantalla completa: arbol",
+            (true, KpFocus::Detail) => "Pantalla completa: detalle",
+        }))
+    }
+
+    fn set_split_level(&mut self, level: u8) -> KpOutcome {
+        self.split_level = level.clamp(1, 5);
+        KpOutcome::Status(format!("Separacion ajustada: {}", self.split_level))
     }
 
     fn move_cursor(&mut self, delta: isize) -> KpOutcome {
@@ -624,8 +704,12 @@ impl KpStudio {
             .clipboard_seconds_left()
             .map(|seconds| format!("clave en portapapeles {seconds} s · "))
             .unwrap_or_default();
+        let movement = match self.focus {
+            KpFocus::Tree => "j/k mover · Enter grupo",
+            KpFocus::Detail => "j/k desplazar",
+        };
         format!(
-            "KEEPASS  {countdown}j/k mover · Enter grupo · / buscar · p clave · u usuario · w URL · v ver · Shift+L bloquear · Esc"
+            "KEEPASS  {countdown}{movement} · Tab panel · / buscar · p clave · u usuario · w URL · v ver · Shift+L bloquear · Esc"
         )
     }
 }
@@ -1152,6 +1236,69 @@ mod tests {
         studio.filter = String::from("lector");
         studio.rebuild_rows();
         assert_eq!(labels(&studio), ["Wiki"]);
+    }
+
+    #[test]
+    fn tab_moves_the_focus_and_the_detail_takes_the_movement_keys() {
+        let mut studio = unlocked();
+        select(&mut studio, "Servidor");
+        let cursor = studio.cursor;
+
+        studio.handle_key(key(KeyCode::Tab));
+        assert_eq!(studio.focus, KpFocus::Detail);
+        studio.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(studio.cursor, cursor, "the selected entry stays put");
+        assert_eq!(studio.detail_scroll, 1);
+        studio.handle_key(key(KeyCode::End));
+        assert_eq!(usize::from(studio.detail_scroll), studio.detail().len() - 1);
+        studio.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(usize::from(studio.detail_scroll), studio.detail().len() - 1);
+        studio.handle_key(key(KeyCode::Home));
+        assert_eq!(studio.detail_scroll, 0);
+
+        // Copy and reveal work from either panel.
+        studio.handle_key(key(KeyCode::Char('v')));
+        assert!(studio.reveal);
+
+        studio.handle_key(key(KeyCode::Tab));
+        assert_eq!(studio.focus, KpFocus::Tree);
+        studio.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(studio.cursor, cursor + 1);
+    }
+
+    #[test]
+    fn search_from_the_detail_returns_the_focus_to_the_tree() {
+        let mut studio = unlocked();
+        studio.handle_key(key(KeyCode::Tab));
+        studio.handle_key(key(KeyCode::Char('/')));
+        assert_eq!(studio.focus, KpFocus::Tree);
+        assert!(studio.filtering);
+    }
+
+    #[test]
+    fn shift_digits_resize_the_panels_and_shift_zero_toggles_fullscreen() {
+        let mut studio = unlocked();
+        assert_eq!(studio.split_level(), DEFAULT_SPLIT_LEVEL);
+        for (symbol, level) in [('!', 1), ('@', 2), ('#', 3), ('$', 4), ('%', 5)] {
+            assert_eq!(
+                studio.handle_key(key(KeyCode::Char(symbol))),
+                KpOutcome::Status(format!("Separacion ajustada: {level}"))
+            );
+            assert_eq!(studio.split_level(), level);
+        }
+
+        studio.handle_key(key(KeyCode::Char(')')));
+        assert!(studio.fullscreen);
+        studio.handle_key(key(KeyCode::Tab));
+        assert!(studio.fullscreen, "fullscreen follows the focus");
+        assert_eq!(studio.focus, KpFocus::Detail);
+        studio.handle_key(key(KeyCode::Char(')')));
+        assert!(!studio.fullscreen);
+
+        // The layout is a preference: locking does not reset it.
+        studio.handle_key(key(KeyCode::Char('L')));
+        assert_eq!(studio.split_level(), 5);
+        assert_eq!(studio.focus, KpFocus::Tree);
     }
 
     #[test]

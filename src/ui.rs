@@ -15,7 +15,7 @@ use crate::{
     },
     config::{config_path, TreeInfoMode},
     http::{self, HttpResponse},
-    keepass_studio::{KpRowKind, KpStudio},
+    keepass_studio::{KpFocus, KpRowKind, KpStudio},
     sql::QueryResult,
     sql_form::{SqlConnForm, SqlFormTest},
     sql_studio::{SqlFocus, SqlPromptKind, SqlRow},
@@ -1497,29 +1497,50 @@ fn render_sql_tree(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_kp_studio(frame: &mut Frame, area: Rect, kp: &KpStudio, status: &str) {
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(40), Constraint::Min(20)])
-        .split(area);
-
-    render_kp_tree(frame, columns[0], kp);
-    render_kp_detail(frame, columns[1], kp, status);
+    // Same rules as the file browser: one panel when it is fullscreen or
+    // the terminal is narrow, otherwise both at the chosen proportion. The
+    // status goes on the detail, or on the tree when that is all there is.
+    if kp.fullscreen || frame.area().width <= 60 {
+        match kp.focus {
+            KpFocus::Tree => render_kp_tree(frame, area, kp, status),
+            KpFocus::Detail => render_kp_detail(frame, area, kp, status),
+        }
+    } else {
+        let body = split_body(frame.area().width, area, kp.split_level());
+        render_kp_tree(frame, body[0], kp, "");
+        render_kp_detail(frame, body[1], kp, status);
+    }
 
     if kp.unlock.is_some() || kp.opening.is_some() {
         render_kp_unlock_popup(frame, kp);
     }
 }
 
-fn render_kp_tree(frame: &mut Frame, area: Rect, kp: &KpStudio) {
+/// A panel of the KeePass studio. The footer is taken by the key hints, so
+/// the last status ("Clave copiada...", "Copiado: usuario") sits on the
+/// bottom edge of the panel that is given one.
+fn kp_block(title: String, focused: bool, status: &str) -> Block<'static> {
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(border_style(focused));
+    if status.is_empty() {
+        block
+    } else {
+        block.title_bottom(Span::styled(
+            format!(" {status} "),
+            Style::default().fg(Color::Yellow),
+        ))
+    }
+}
+
+fn render_kp_tree(frame: &mut Frame, area: Rect, kp: &KpStudio, status: &str) {
     let title = if kp.filter.is_empty() {
         format!(" KeePass · {} ", kp.file_name())
     } else {
         format!(" KeePass · buscar: {} ", kp.filter)
     };
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(border_style(true));
+    let block = kp_block(title, kp.focus == KpFocus::Tree, status);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1581,19 +1602,12 @@ fn render_kp_tree(frame: &mut Frame, area: Rect, kp: &KpStudio) {
     frame.render_stateful_widget(List::new(items), inner, &mut state);
 }
 
-/// The footer is taken by the key hints, so the last status ("Clave
-/// copiada...", "Copiado: usuario") sits on the bottom edge of this panel.
 fn render_kp_detail(frame: &mut Frame, area: Rect, kp: &KpStudio, status: &str) {
-    let mut block = Block::default()
-        .title(" Detalle ")
-        .borders(Borders::ALL)
-        .border_style(border_style(false));
-    if !status.is_empty() {
-        block = block.title_bottom(Span::styled(
-            format!(" {status} "),
-            Style::default().fg(Color::Yellow),
-        ));
-    }
+    let block = kp_block(
+        String::from(" Detalle "),
+        kp.focus == KpFocus::Detail,
+        status,
+    );
     let inner = block.inner(area);
     frame.render_widget(block, area);
 

@@ -266,7 +266,10 @@ La base se abre en **solo lectura**: el estudio no crea, edita ni guarda nada.
 | `p` | copiar la clave |
 | `u` / `w` | copiar el usuario / la URL |
 | `v` | mostrar u ocultar la clave de la entrada elegida |
-| `PageDown` / `PageUp` | desplazar el detalle |
+| `Tab` | pasar el foco entre el árbol y el detalle; con el foco en el detalle, `j` / `k` lo desplazan |
+| `PageDown` / `PageUp` | desplazar el detalle desde cualquier panel |
+| `Shift+1..5` | ajustar la proporción entre paneles |
+| `Shift+0` | pantalla completa del panel enfocado |
 | `Shift+L` | bloquear: vuelve a pedir la clave maestra |
 | `Esc` | limpiar la búsqueda o cerrar el estudio |
 
