@@ -6,6 +6,7 @@ mod markdown;
 mod postman;
 mod share;
 mod sql;
+mod sql_form;
 mod sql_studio;
 mod strings;
 mod studio;

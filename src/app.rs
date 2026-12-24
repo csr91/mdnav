@@ -21,6 +21,7 @@ use crate::{
         load_preview, mermaid_terminal_canvas, MermaidBlock, MermaidCanvas, PreviewDocument,
     },
     postman, sql,
+    sql_form::{SqlConnForm, SqlFormMode, SqlFormTest},
     sql_studio::{self, SqlFocus, SqlPrompt, SqlPromptKind, SqlRow, SqlStudio},
     studio::{self, StudioPanel, StudioPrompt},
 };
@@ -3313,6 +3314,9 @@ Elegi un environment con e en el estudio, o con :@http env.",
         if self.sql.exit_prompt {
             return self.handle_sql_exit_prompt_key(key);
         }
+        if self.sql.form.is_some() {
+            return self.handle_sql_form_key(key);
+        }
         if self.sql.prompt.is_some() {
             return self.handle_sql_prompt_key(key);
         }
@@ -3382,9 +3386,8 @@ Elegi un environment con e en el estudio, o con :@http env.",
             KeyCode::Up | KeyCode::Char('k') => self.sql.move_cursor(-1),
             KeyCode::Down | KeyCode::Char('j') => self.sql.move_cursor(1),
             KeyCode::Enter => self.activate_sql_row()?,
-            KeyCode::Char('c') => {
-                self.open_sql_prompt(SqlPromptKind::NewConnectionName, "Nombre de la conexion")
-            }
+            KeyCode::Char('c') => self.sql.form = Some(SqlConnForm::new_connection()),
+            KeyCode::Char('e') => self.start_edit_sql_row(),
             KeyCode::Char('E') => self.start_new_sql_environment(),
             KeyCode::Char('n') => self.start_new_sql_query(),
             KeyCode::Char('r') => self.start_rename_sql_row(),
@@ -3561,10 +3564,165 @@ Elegi un environment con e en el estudio, o con :@http env.",
             self.status = String::from("Primero crea una conexion con c");
             return;
         };
-        self.open_sql_prompt(
-            SqlPromptKind::NewEnvironmentName { connection_dir },
-            "Nombre del entorno (dev, staging, prod...)",
-        );
+        let Some(connection) = self
+            .sql
+            .connections
+            .iter()
+            .find(|connection| connection.path == connection_dir)
+        else {
+            return;
+        };
+        self.sql.form = Some(SqlConnForm::new_environment(
+            connection_dir,
+            connection.name.clone(),
+            connection.engine,
+        ));
+    }
+
+    /// `e` on a connection or an environment opens the form on that
+    /// environment's value. On a connection row it is the environment a
+    /// query would run against; a connection with none gets a new one.
+    fn start_edit_sql_row(&mut self) {
+        let (ci, ei) = match self.sql.selected_row() {
+            Some(SqlRow::Environment(ci, ei)) => (ci, Some(ei)),
+            Some(SqlRow::Connection(ci)) => (ci, None),
+            _ => {
+                self.status = String::from("e edita una conexion o un entorno");
+                return;
+            }
+        };
+        let connection = &self.sql.connections[ci];
+        let ei = ei.or_else(|| {
+            match resolve_sql_environment(connection, &self.config.sql_environments) {
+                Some((name, _, _)) => connection
+                    .environments
+                    .iter()
+                    .position(|environment| environment.name == name),
+                None => (!connection.environments.is_empty()).then_some(0),
+            }
+        });
+        let form = match ei {
+            Some(ei) => SqlConnForm::edit_environment(
+                connection.path.clone(),
+                connection.name.clone(),
+                connection.engine,
+                &connection.environments[ei],
+            ),
+            None => SqlConnForm::new_environment(
+                connection.path.clone(),
+                connection.name.clone(),
+                connection.engine,
+            ),
+        };
+        self.sql.form = Some(form);
+    }
+
+    fn handle_sql_form_key(&mut self, key: KeyEvent) -> Result<()> {
+        let ctrl = key
+            .modifiers
+            .contains(crossterm::event::KeyModifiers::CONTROL);
+        let Some(form) = self.sql.form.as_mut() else {
+            return Ok(());
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.sql.form = None;
+                self.status = String::from("Cancelado");
+            }
+            KeyCode::Enter => self.save_sql_form()?,
+            KeyCode::Char('t' | 'T') if ctrl => self.start_sql_form_test(),
+            KeyCode::F(5) => self.start_sql_form_test(),
+            KeyCode::Char('r' | 'R') if ctrl => form.reveal_password = !form.reveal_password,
+            KeyCode::Tab | KeyCode::Down => form.move_focus(1),
+            KeyCode::BackTab | KeyCode::Up => form.move_focus(-1),
+            KeyCode::Left => form.cycle(-1),
+            KeyCode::Right => form.cycle(1),
+            KeyCode::Backspace => form.backspace(),
+            KeyCode::Char(c) if !ctrl => form.type_char(c),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Tries the connection the form currently describes, without saving
+    /// anything. The result shows up inside the form (`poll_sql`).
+    fn start_sql_form_test(&mut self) {
+        let Some(form) = self.sql.form.as_mut() else {
+            return;
+        };
+        if matches!(form.test, Some(SqlFormTest::Running(_))) {
+            return;
+        }
+        match form.connection_value() {
+            Ok(value) => {
+                form.error = None;
+                form.test = Some(SqlFormTest::Running(sql::spawn_test(form.engine, value)));
+            }
+            Err(err) => form.error = Some(err),
+        }
+    }
+
+    /// Enter in the form: validates, writes the connection or environment
+    /// and closes. On any error the form stays open showing it.
+    fn save_sql_form(&mut self) -> Result<()> {
+        let Some(form) = self.sql.form.as_mut() else {
+            return Ok(());
+        };
+        let value = match form.connection_value() {
+            Ok(value) => value,
+            Err(err) => {
+                form.error = Some(err);
+                return Ok(());
+            }
+        };
+        let mode = form.mode.clone();
+        let engine = form.engine;
+        let name = form.name.trim().to_string();
+        let secret = form.secret;
+        let outcome = match &mode {
+            SqlFormMode::NewConnection => {
+                let Some(root) = self.sql.connections_root.clone() else {
+                    return Ok(());
+                };
+                sql_studio::create_connection(&root, &name, engine, &value, secret)
+                    .map(|path| (path, format!("Conexion \"{name}\" creada")))
+            }
+            SqlFormMode::NewEnvironment { connection_dir, .. } => {
+                sql_studio::create_environment(connection_dir, &name, &value, secret)
+                    .map(|()| (connection_dir.clone(), format!("Entorno \"{name}\" creado")))
+            }
+            SqlFormMode::EditEnvironment {
+                connection_dir,
+                env_name,
+                ..
+            } => {
+                sql_studio::update_environment(connection_dir, env_name, &value, secret).map(|()| {
+                    (
+                        connection_dir.clone(),
+                        format!("Entorno \"{env_name}\" actualizado"),
+                    )
+                })
+            }
+        };
+        match outcome {
+            Ok((path, message)) => {
+                self.sql.form = None;
+                self.refresh_sql_library();
+                if matches!(mode, SqlFormMode::EditEnvironment { .. }) {
+                    // The cached table list came from the old value.
+                    self.sql.forget_schema(&path);
+                }
+                self.sql.focus_connection(&path);
+                self.activate_sole_sql_environments()?;
+                self.status = message;
+            }
+            Err(err) => {
+                if let Some(form) = self.sql.form.as_mut() {
+                    form.error = Some(err.to_string());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn start_rename_sql_row(&mut self) {
@@ -3692,9 +3850,6 @@ Elegi un environment con e en el estudio, o con :@http env.",
         let Some(prompt) = self.sql.prompt.as_ref() else {
             return Ok(());
         };
-        if matches!(prompt.kind, SqlPromptKind::NewEnvironmentSecret { .. }) {
-            return self.handle_sql_secret_prompt_key(key);
-        }
         let is_confirm = matches!(
             prompt.kind,
             SqlPromptKind::ConfirmDeleteConnection { .. }
@@ -3719,86 +3874,12 @@ Elegi un environment con e en el estudio, o con :@http env.",
         Ok(())
     }
 
-    /// "Es un valor secreto?" step of creating an environment: y/n, not
-    /// free text, so it gets its own small key handler.
-    fn handle_sql_secret_prompt_key(&mut self, key: KeyEvent) -> Result<()> {
-        match key.code {
-            KeyCode::Char('y' | 'Y') => self.finish_new_sql_environment(true)?,
-            KeyCode::Char('n' | 'N') => self.finish_new_sql_environment(false)?,
-            KeyCode::Esc => {
-                self.sql.prompt = None;
-                self.status = String::from("Cancelado");
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn finish_new_sql_environment(&mut self, secret: bool) -> Result<()> {
-        let Some(prompt) = self.sql.prompt.take() else {
-            return Ok(());
-        };
-        let SqlPromptKind::NewEnvironmentSecret {
-            connection_dir,
-            name,
-            value,
-        } = prompt.kind
-        else {
-            return Ok(());
-        };
-        match sql_studio::create_environment(&connection_dir, &name, &value, secret) {
-            Ok(()) => {
-                self.refresh_sql_library();
-                self.sql.focus_connection(&connection_dir);
-                self.activate_sole_sql_environments()?;
-                self.status = format!("Entorno \"{name}\" creado");
-            }
-            Err(err) => self.status = format!("No se pudo crear el entorno: {err}"),
-        }
-        Ok(())
-    }
-
     fn confirm_sql_prompt(&mut self) -> Result<()> {
         let Some(prompt) = self.sql.prompt.take() else {
             return Ok(());
         };
         let SqlPrompt { kind, input, .. } = prompt;
         match kind {
-            SqlPromptKind::NewConnectionName => {
-                let name = input.trim().to_string();
-                if name.is_empty() {
-                    self.status = String::from("Hace falta un nombre");
-                    return Ok(());
-                }
-                self.open_sql_prompt(
-                    SqlPromptKind::NewConnectionEngine { name },
-                    "Motor: sqlite / postgres / mysql",
-                );
-            }
-            SqlPromptKind::NewConnectionEngine { name } => {
-                let Some(engine) = sql::Engine::parse(&input) else {
-                    self.status = String::from("Motor invalido. Usa sqlite, postgres o mysql");
-                    return Ok(());
-                };
-                self.open_sql_prompt(
-                    SqlPromptKind::NewConnectionValue { name, engine },
-                    engine.value_hint(),
-                );
-            }
-            SqlPromptKind::NewConnectionValue { name, engine } => {
-                let value = input.trim().to_string();
-                let Some(root) = self.sql.connections_root.clone() else {
-                    return Ok(());
-                };
-                match sql_studio::create_connection(&root, &name, engine, &value) {
-                    Ok(path) => {
-                        self.refresh_sql_library();
-                        self.sql.focus_connection(&path);
-                        self.status = format!("Conexion \"{name}\" creada");
-                    }
-                    Err(err) => self.status = format!("No se pudo crear la conexion: {err}"),
-                }
-            }
             SqlPromptKind::RenameConnection { path } => {
                 let new_name = input.trim().to_string();
                 match sql_studio::rename_connection(&path, &new_name) {
@@ -3857,49 +3938,6 @@ Elegi un environment con e en el estudio, o con :@http env.",
                     }
                     Err(err) => self.status = format!("No se pudo crear la query: {err}"),
                 }
-            }
-            SqlPromptKind::NewEnvironmentName { connection_dir } => {
-                let name = input.trim().to_string();
-                if name.is_empty() {
-                    self.status = String::from("Hace falta un nombre");
-                    return Ok(());
-                }
-                let hint = self
-                    .sql
-                    .connections
-                    .iter()
-                    .find(|connection| connection.path == connection_dir)
-                    .map(|connection| connection.engine.value_hint())
-                    .unwrap_or_else(|| sql::Engine::Sqlite.value_hint());
-                self.open_sql_prompt(
-                    SqlPromptKind::NewEnvironmentValue {
-                        connection_dir,
-                        name,
-                    },
-                    hint,
-                );
-            }
-            SqlPromptKind::NewEnvironmentValue {
-                connection_dir,
-                name,
-            } => {
-                let value = input.trim().to_string();
-                if value.is_empty() {
-                    self.status = String::from("Hace falta un valor");
-                    return Ok(());
-                }
-                self.open_sql_prompt(
-                    SqlPromptKind::NewEnvironmentSecret {
-                        connection_dir,
-                        name,
-                        value,
-                    },
-                    "Es un valor secreto? y/n",
-                );
-            }
-            SqlPromptKind::NewEnvironmentSecret { .. } => {
-                // Resolved by `handle_sql_secret_prompt_key`'s y/n handler,
-                // never by a plain Enter.
             }
             SqlPromptKind::RenameEnvironment {
                 connection_dir,
@@ -4027,13 +4065,20 @@ Elegi un environment con e en el estudio, o con :@http env.",
     }
 
     pub fn sql_busy(&self) -> bool {
-        self.sql.in_flight.is_some() || self.sql.schema_in_flight.is_some()
+        self.sql.in_flight.is_some()
+            || self.sql.schema_in_flight.is_some()
+            || self
+                .sql
+                .form
+                .as_ref()
+                .is_some_and(|form| matches!(form.test, Some(SqlFormTest::Running(_))))
     }
 
     /// Collects the result of the query on the wire once it is done. Called
     /// on every tick of the UI loop, mirroring `poll_http`.
     pub fn poll_sql(&mut self) {
         self.poll_sql_schema();
+        self.poll_sql_form_test();
         let Some(in_flight) = self.sql.in_flight.as_ref() else {
             return;
         };
@@ -4069,6 +4114,23 @@ Elegi un environment con e en el estudio, o con :@http env.",
         self.sql.row_offset = 0;
         self.sql.col_offset = 0;
         self.sql.result = Some(result);
+    }
+
+    /// Collects the form's "probar conexion" result once its worker is done.
+    fn poll_sql_form_test(&mut self) {
+        let Some(form) = self.sql.form.as_mut() else {
+            return;
+        };
+        let Some(SqlFormTest::Running(in_flight)) = form.test.as_ref() else {
+            return;
+        };
+        let Some(result) = in_flight.try_finish() else {
+            return;
+        };
+        form.test = Some(match result {
+            Ok(message) => SqlFormTest::Passed(message),
+            Err(err) => SqlFormTest::Failed(err),
+        });
     }
 
     /// Collects a schema load (table/column listing) once its worker is

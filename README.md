@@ -180,9 +180,34 @@ sql/
     └── listar-notas.sql   # una query por archivo
 ```
 
-La primera vez aparece `ejemplo`, una conexión SQLite con una tabla `notas` y la query `listar-notas`. `c` crea otra conexión: pide el nombre, el motor y el valor de su entorno `default`. `n` agrega una query.
+La primera vez aparece `ejemplo`, una conexión SQLite con una tabla `notas` y la query `listar-notas`. `c` abre el formulario de conexión nueva y `e` el de una existente. `n` agrega una query.
 
-El valor de un entorno depende del motor:
+**Formulario de conexión.** `c` (conexión nueva), `Shift+E` (entorno nuevo en la conexión del cursor) y `e` (editar) abren el mismo formulario, con un campo por dato en vez de un connection string escrito a mano:
+
+| Campo | Qué es |
+|-------|--------|
+| Nombre / Entorno | nombre de la conexión, o del entorno si es uno nuevo |
+| Motor | `postgres`, `mysql` o `sqlite`; solo se elige al crear la conexión |
+| Host, Puerto, Usuario, Clave, Base | los datos del servidor. El puerto arranca en el default del motor (5432 o 3306) y la clave se ve como `•••` |
+| TLS | solo PostgreSQL: `auto`, `obligatorio` o `desactivado` (el `sslmode` del connection string) |
+| Certificado | `validar` o `no validar`, para un servidor con certificado autofirmado o de una CA interna |
+| Secreto | si el valor va al `.env` de la conexión (por defecto sí) o queda en `connection.toml` |
+| Archivo | con SQLite, la ruta del `.sqlite` en vez de todo lo anterior. `~/` se expande |
+
+| Tecla | Acción |
+|-------|--------|
+| `Tab` / `Shift+Tab` o `↓` / `↑` | campo siguiente / anterior |
+| `←` / `→` o `Espacio` | cambiar el valor de Motor, TLS, Certificado y Secreto |
+| `Ctrl+T` o `F5` | probar la conexión sin guardar: muestra la versión del servidor o el error. Espera hasta 8 segundos |
+| `Ctrl+R` | mostrar u ocultar la clave |
+| `Enter` | guardar |
+| `Esc` | cancelar |
+
+Si ya tenés el connection string, pegalo entero en **Host**: al cambiar de campo, probar o guardar se reparte en los campos (y al crear una conexión, también elige el motor). Usuario, clave y base se escapan al guardar, así que una clave con `@`, `/` o `:` funciona sin tocarla.
+
+`e` sobre un entorno edita ese entorno; sobre una conexión, el entorno activo. Guardar una edición descarta la lista de `Tablas` en memoria, que venía del valor anterior. Un valor que el formulario no sabe separar (por ejemplo un DSN de PostgreSQL `host=... user=...`) se edita como un solo campo de texto y no se reescribe.
+
+Lo que queda guardado es lo mismo de siempre, un solo valor por entorno, que depende del motor:
 
 | Motor | Se escribe como | Valor del entorno |
 |-------|-----------------|-------------------|
@@ -201,8 +226,9 @@ Para ejecutar hace falta una conexión activa y un entorno. `Enter` sobre una co
 | `Tab` / `Shift+Tab` | árbol → query → resultado (`Shift+Tab` al revés) |
 | `Enter` | en el árbol, activar conexión, elegir entorno, abrir query o desplegar `Tablas` y una tabla; en la query, ejecutar |
 | letra | en la query, escribe; `Backspace` borra |
-| `c` | conexión nueva: nombre, motor y valor |
-| `Shift+E` | entorno nuevo: nombre, valor (ruta o connection string, según el motor) y si es secreto (`y` / `n`) |
+| `c` | conexión nueva (formulario) |
+| `e` | editar la conexión o el entorno del cursor (formulario) |
+| `Shift+E` | entorno nuevo en la conexión del cursor (formulario) |
 | `n` | query nueva con el texto del editor |
 | `r` | renombrar (el nombre no puede llevar `.` ni `/`) |
 | `y` | duplicar la conexión, el entorno o la query |
@@ -210,9 +236,9 @@ Para ejecutar hace falta una conexión activa y un entorno. `Enter` sobre una co
 | `PgDn` / `PgUp` | página siguiente / anterior del resultado |
 | `Esc` | salir del estudio |
 
-Cada conexión puede tener varios entornos (dev, staging, prod...), cada uno con su valor. Un entorno secreto no guarda el valor en `connection.toml`: va al `.env` de la conexión, bajo el nombre del entorno en mayúsculas. El entorno `default` que crea `c` no es secreto: si el connection string lleva una clave, creá un entorno secreto con `Shift+E`. Duplicar una conexión copia la carpeta entera, `.env` incluido.
+Cada conexión puede tener varios entornos (dev, staging, prod...), cada uno con su valor. Un entorno secreto no guarda el valor en `connection.toml`: va al `.env` de la conexión, bajo el nombre del entorno en mayúsculas. En PostgreSQL y MySQL el formulario marca **Secreto** por defecto, porque el connection string suele llevar la clave; `e` permite cambiarlo después y mueve el valor de un archivo al otro. Duplicar una conexión copia la carpeta entera, `.env` incluido.
 
-**TLS (PostgreSQL y MySQL):** para el caso común no hay que configurar nada. PostgreSQL respeta el `sslmode` del connection string: por defecto (`prefer`) usa TLS si el servidor lo soporta y si no sigue en texto plano, y el certificado se valida contra los certificados raíz del sistema. MySQL hace lo mismo a mano: intenta con TLS y, si el servidor responde que no lo soporta, reintenta sin cifrar. Para un servidor con certificado autofirmado o de una CA interna, agregá `sslinsecure=true` (o `sslinsecure=1`) a los parámetros de la URL, por ejemplo `postgres://usuario:clave@host:5432/base?sslmode=require&sslinsecure=true`: la conexión sigue cifrada, pero no se valida quién firmó el certificado. mdnav saca ese parámetro antes de pasarle la URL al driver.
+**TLS (PostgreSQL y MySQL):** para el caso común no hay que configurar nada. PostgreSQL respeta el `sslmode` del connection string: por defecto (`prefer`) usa TLS si el servidor lo soporta y si no sigue en texto plano, y el certificado se valida contra los certificados raíz del sistema. MySQL hace lo mismo a mano: intenta con TLS y, si el servidor responde que no lo soporta, reintenta sin cifrar. Para un servidor con certificado autofirmado o de una CA interna, poné **Certificado** en `no validar` en el formulario, que agrega `sslinsecure=true` (o `sslinsecure=1`) a los parámetros de la URL, por ejemplo `postgres://usuario:clave@host:5432/base?sslmode=require&sslinsecure=true`: la conexión sigue cifrada, pero no se valida quién firmó el certificado. mdnav saca ese parámetro antes de pasarle la URL al driver.
 
 **Tablas:** `Enter` sobre la rama `Tablas` de una conexión lista sus tablas usando el entorno activo de esa conexión (o el único que tenga), y `Enter` sobre una tabla muestra sus columnas con el tipo, 🔑 si es primary key y `NOT NULL` si no acepta nulos. Mientras carga se ve `Tablas (cargando...)`, después la cantidad de tablas; si falla se ve el error y otro `Enter` reintenta. En SQLite salen las tablas de `sqlite_master` (sin las internas `sqlite_*`), en PostgreSQL las del schema `public` y en MySQL las de la base del connection string. La lista se carga una vez y queda en memoria hasta que salís del estudio: después `Enter` solo la pliega o la despliega, aunque cambies de entorno. Se carga un esquema por vez.
 

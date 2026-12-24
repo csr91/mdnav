@@ -35,7 +35,7 @@ use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, Once};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result as AnyResult};
 use mysql::prelude::Queryable;
@@ -633,6 +633,128 @@ pub fn spawn_schema(engine: Engine, conn_string: String) -> SchemaInFlight {
     SchemaInFlight { receiver }
 }
 
+/// How long a "probar conexion" attempt waits for the server before giving
+/// up. Queries have no such limit (they can be cancelled); a test against a
+/// mistyped host should fail fast instead of hanging on the TCP timeout.
+const TEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// One connection test running on a worker thread: connect, ask the server
+/// for its version, disconnect. `Ok` carries a short line to show the user.
+pub struct TestInFlight {
+    receiver: Receiver<Result<String, String>>,
+}
+
+impl TestInFlight {
+    pub fn try_finish(&self) -> Option<Result<String, String>> {
+        match self.receiver.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(String::from(
+                "El worker de prueba termino sin resultado",
+            ))),
+        }
+    }
+}
+
+pub fn spawn_test(engine: Engine, conn_string: String) -> TestInFlight {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = sender.send(test_connection(engine, &conn_string));
+    });
+    TestInFlight { receiver }
+}
+
+/// Opens a connection the same way a query would (same TLS rules), but with
+/// a connect timeout, and reports the server version. Never creates a
+/// sqlite file: a path that does not exist yet is reported, not created.
+pub fn test_connection(engine: Engine, conn_string: &str) -> Result<String, String> {
+    match engine {
+        Engine::Sqlite => {
+            if !Path::new(conn_string).exists() {
+                return Ok(String::from(
+                    "El archivo no existe todavia: se crea con la primera consulta",
+                ));
+            }
+            let conn = Connection::open_with_flags(
+                conn_string,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .map_err(|err| format!("No se pudo abrir {conn_string}: {err}"))?;
+            // Reading the catalog is what actually proves the file is a
+            // sqlite database: opening alone succeeds on any readable file.
+            conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(|err| format!("No es una base sqlite valida: {err}"))?;
+            let version: String = conn
+                .query_row("SELECT sqlite_version()", [], |row| row.get(0))
+                .map_err(|err| err.to_string())?;
+            Ok(format!("SQLite {version}"))
+        }
+        Engine::Postgres => {
+            let (dsn, _insecure, tls) = postgres_tls(conn_string)?;
+            let mut config: postgres::Config = dsn
+                .parse()
+                .map_err(|err: postgres::Error| format!("Connection string invalido: {err}"))?;
+            config.connect_timeout(TEST_CONNECT_TIMEOUT);
+            let mut client = config
+                .connect(tls)
+                .map_err(|err| format!("No se pudo conectar: {}", error_chain(&err)))?;
+            let row = client
+                .query_one("SELECT version()", &[])
+                .map_err(|err| err.to_string())?;
+            let version: String = row.get(0);
+            Ok(short_version(&version))
+        }
+        Engine::Mysql => {
+            let (clean, insecure) = extract_tls_insecure_flag(conn_string);
+            let opts = mysql::Opts::from_url(&clean)
+                .map_err(|err| format!("Connection string invalido: {err}"))?;
+            let plain =
+                mysql::OptsBuilder::from_opts(opts).tcp_connect_timeout(Some(TEST_CONNECT_TIMEOUT));
+            let ssl_opts = mysql::SslOpts::default().with_danger_accept_invalid_certs(insecure);
+            let mut conn = match mysql::Conn::new(plain.clone().ssl_opts(ssl_opts)) {
+                Ok(conn) => conn,
+                Err(mysql::Error::DriverError(mysql::DriverError::TlsNotSupported)) => {
+                    mysql::Conn::new(plain).map_err(|err| format!("No se pudo conectar: {err}"))?
+                }
+                Err(err) => return Err(format!("No se pudo conectar: {err}")),
+            };
+            let version: Option<String> = conn
+                .query_first("SELECT VERSION()")
+                .map_err(|err| err.to_string())?;
+            Ok(format!("MySQL {}", version.unwrap_or_default()))
+        }
+    }
+}
+
+/// An error with its causes appended. The postgres driver's own message
+/// for a failed connect is just "error connecting to server"; the reason
+/// (refused, timed out, bad password, unknown host) is in the source chain.
+fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut text = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !text.contains(&cause_text) {
+            text.push_str(": ");
+            text.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    text
+}
+
+/// `SELECT version()` on postgres returns a full build line ("PostgreSQL
+/// 16.2 on x86_64-pc-linux-gnu, compiled by gcc..."); keep the first two
+/// words, which is all a one-line status has room for.
+fn short_version(full: &str) -> String {
+    full.split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Pulls a `sslinsecure=true` flag out of a connection string before handing
 /// the rest to the postgres/mysql URL parsers, which both reject any query
 /// parameter they do not recognize themselves. The flag skips certificate
@@ -912,7 +1034,6 @@ pub fn spawn_query(engine: Engine, conn_string: String, sql: String, offset: usi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn memory_conn() -> Connection {
         Connection::open_in_memory().expect("in-memory sqlite")
@@ -1093,6 +1214,43 @@ mod tests {
         let name_column = users.columns.iter().find(|c| c.name == "name").unwrap();
         assert!(!name_column.nullable);
         assert!(!name_column.primary_key);
+    }
+
+    #[test]
+    fn test_connection_reports_sqlite_version_and_never_creates_a_file() {
+        let dir = std::env::temp_dir().join(format!("mdnav-sql-test-conn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("no-existe.sqlite");
+        let message = test_connection(Engine::Sqlite, &missing.to_string_lossy()).unwrap();
+        assert!(message.contains("no existe"));
+        assert!(!missing.exists());
+
+        let real = dir.join("real.sqlite");
+        init_example_db(&real).unwrap();
+        let message = test_connection(Engine::Sqlite, &real.to_string_lossy()).unwrap();
+        assert!(message.starts_with("SQLite "));
+
+        let garbage = dir.join("texto.sqlite");
+        std::fs::write(&garbage, "esto no es una base de datos, es texto plano").unwrap();
+        assert!(test_connection(Engine::Sqlite, &garbage.to_string_lossy()).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_connection_rejects_a_malformed_connection_string() {
+        assert!(test_connection(Engine::Postgres, "esto no es una url").is_err());
+        assert!(test_connection(Engine::Mysql, "esto no es una url").is_err());
+    }
+
+    #[test]
+    fn short_version_keeps_engine_and_number() {
+        assert_eq!(
+            short_version("PostgreSQL 16.2 on x86_64-pc-linux-gnu, compiled by gcc"),
+            "PostgreSQL 16.2"
+        );
     }
 
     #[test]

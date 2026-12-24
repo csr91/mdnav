@@ -16,6 +16,7 @@ use crate::{
     config::{config_path, TreeInfoMode},
     http::{self, HttpResponse},
     sql::QueryResult,
+    sql_form::{SqlConnForm, SqlFormTest},
     sql_studio::{SqlFocus, SqlPromptKind, SqlRow},
     strings::Strings,
     studio::{self, CellCol, EditorCursor, EditorTab, StudioPanel, StudioPrompt},
@@ -83,12 +84,16 @@ pub fn render(frame: &mut Frame, app: &App) {
     } else if app.sql.active {
         let text = if app.sql.exit_prompt {
             String::from("SQL  g guarda y sale · d descarta · Esc sigue editando")
+        } else if app.sql.form.is_some() {
+            String::from(
+                "SQL  Tab/↑↓ campo · ←/→ opcion · Ctrl+T probar · Ctrl+R ver clave · Enter guarda · Esc cancela",
+            )
         } else if app.sql.prompt.is_some() {
             String::from("SQL  Enter confirma · Esc cancela")
         } else {
             match app.sql.focus {
                 SqlFocus::Tree => String::from(
-                    "SQL  j/k mover · Enter abrir/activar · c conexion · Shift+E entorno · n query · r renombrar · y duplicar · x borrar · Tab · Esc",
+                    "SQL  j/k mover · Enter abrir/activar · c conexion · e editar · Shift+E entorno · n query · r renombrar · y duplicar · x borrar · Tab · Esc",
                 ),
                 SqlFocus::Query => String::from("SQL  Enter ejecuta · Tab cambia de panel · Esc cierra"),
                 SqlFocus::Results => {
@@ -1230,9 +1235,107 @@ fn render_sql_studio(frame: &mut Frame, area: Rect, app: &App) {
 
     if app.sql.exit_prompt {
         render_sql_exit_popup(frame);
+    } else if app.sql.form.is_some() {
+        render_sql_form_popup(frame, app);
     } else if app.sql.prompt.is_some() {
         render_sql_prompt_popup(frame, app);
     }
+}
+
+/// The connection form: one row per field, the focused one marked, and a
+/// last line with the validation error or the "probar conexion" result.
+fn render_sql_form_popup(frame: &mut Frame, app: &App) {
+    let Some(form) = app.sql.form.as_ref() else {
+        return;
+    };
+    let fields = form.fields();
+    let focused = form.focused();
+    let area = frame.area();
+    let width = 72.min(area.width.saturating_sub(4)).max(30);
+    // Rows, a blank line, the status line (room for it to wrap) and borders.
+    let height = (fields.len() as u16 + 6).min(area.height.saturating_sub(2));
+    let popup_area = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup_area);
+    let block = Block::default()
+        .title(form.title())
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Green));
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    let hint_style = Style::default().fg(Color::DarkGray);
+    let mut lines: Vec<Line> = Vec::new();
+    for field in &fields {
+        let is_focused = *field == focused;
+        let marker = if is_focused { "▸ " } else { "  " };
+        let label_style = if is_focused {
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        let mut spans = vec![Span::styled(
+            format!("{marker}{:<12}", form.label(*field)),
+            label_style,
+        )];
+        let text = form.display(*field);
+        if SqlConnForm::is_choice(*field) {
+            let shown = if is_focused {
+                format!("‹ {text} ›")
+            } else {
+                text
+            };
+            spans.push(Span::styled(shown, Style::default().fg(Color::Cyan)));
+        } else {
+            let empty = text.is_empty();
+            // A value longer than the row shows its tail, where typing
+            // happens, instead of wrapping under the label.
+            let room = (inner.width as usize).saturating_sub(16).max(4);
+            let length = text.chars().count();
+            let text = if length > room {
+                let tail: String = text.chars().skip(length - (room - 1)).collect();
+                format!("…{tail}")
+            } else {
+                text
+            };
+            spans.push(Span::styled(text, Style::default().fg(Color::White)));
+            if is_focused {
+                spans.push(Span::styled("█", Style::default().fg(Color::Green)));
+            }
+            if empty {
+                spans.push(Span::styled(
+                    format!(" {}", form.placeholder(*field)),
+                    hint_style,
+                ));
+            }
+        }
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::from(""));
+
+    let (status, color) = if let Some(err) = &form.error {
+        (format!("✗ {err}"), Color::Red)
+    } else {
+        match &form.test {
+            Some(SqlFormTest::Running(_)) => (String::from("Probando conexion..."), Color::Yellow),
+            Some(SqlFormTest::Passed(message)) => {
+                (format!("✓ Conexion OK · {message}"), Color::Green)
+            }
+            Some(SqlFormTest::Failed(err)) => (format!("✗ {err}"), Color::Red),
+            None => (
+                String::from("Ctrl+T prueba la conexion sin guardar"),
+                Color::DarkGray,
+            ),
+        }
+    };
+    lines.push(Line::from(Span::styled(status, Style::default().fg(color))));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 fn render_sql_exit_popup(frame: &mut Frame) {
@@ -1416,7 +1519,6 @@ fn render_sql_prompt_popup(frame: &mut Frame, app: &App) {
         SqlPromptKind::ConfirmDeleteConnection { .. }
             | SqlPromptKind::ConfirmDeleteQuery { .. }
             | SqlPromptKind::ConfirmDeleteEnvironment { .. }
-            | SqlPromptKind::NewEnvironmentSecret { .. }
     );
     let area = frame.area();
     let width = 60.min(area.width.saturating_sub(4)).max(20);

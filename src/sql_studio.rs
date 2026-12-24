@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     http,
     sql::{self, ColumnInfo, Engine, InFlight, QueryResult, SchemaInFlight},
+    sql_form::SqlConnForm,
     studio::validate_entry_name,
 };
 
@@ -107,14 +108,6 @@ pub enum SqlFocus {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SqlPromptKind {
-    NewConnectionName,
-    NewConnectionEngine {
-        name: String,
-    },
-    NewConnectionValue {
-        name: String,
-        engine: Engine,
-    },
     RenameConnection {
         path: PathBuf,
     },
@@ -123,18 +116,6 @@ pub enum SqlPromptKind {
     },
     NewQueryName {
         connection_dir: PathBuf,
-    },
-    NewEnvironmentName {
-        connection_dir: PathBuf,
-    },
-    NewEnvironmentValue {
-        connection_dir: PathBuf,
-        name: String,
-    },
-    NewEnvironmentSecret {
-        connection_dir: PathBuf,
-        name: String,
-        value: String,
     },
     RenameEnvironment {
         connection_dir: PathBuf,
@@ -184,6 +165,9 @@ pub struct SqlStudio {
     pub row_offset: usize,
     pub col_offset: usize,
     pub prompt: Option<SqlPrompt>,
+    /// The connection form (new connection, new environment or edit), when
+    /// open. Takes every key until it is saved or cancelled.
+    pub form: Option<SqlConnForm>,
     /// Showing the g/d/Esc save-or-discard prompt because the query editor
     /// has unsaved text and the user tried to leave.
     pub exit_prompt: bool,
@@ -211,6 +195,7 @@ impl Default for SqlStudio {
             row_offset: 0,
             col_offset: 0,
             prompt: None,
+            form: None,
             exit_prompt: false,
             schema_in_flight: None,
         }
@@ -225,6 +210,7 @@ impl SqlStudio {
         self.in_flight = None;
         self.schema_in_flight = None;
         self.prompt = None;
+        self.form = None;
         self.exit_prompt = false;
     }
 
@@ -353,6 +339,16 @@ impl SqlStudio {
         self.active_connection = Some(self.connections[ci].path.clone());
         if let Some(cursor) = self.row_index(SqlRow::Query(ci, qi)) {
             self.cursor = cursor;
+        }
+    }
+
+    /// Drops a connection's cached table list, so the next expand of
+    /// "Tablas" loads it again — used after its value was edited.
+    pub fn forget_schema(&mut self, path: &Path) {
+        if let Some(connection) = self.connections.iter_mut().find(|c| c.path == path) {
+            connection.tables = None;
+            connection.tables_error = None;
+            connection.tables_expanded = false;
         }
     }
 
@@ -525,6 +521,18 @@ fn resolve_environments(dir: &Path, file: &ConnectionFile) -> Vec<SqlEnvironment
     }
 }
 
+/// Writes a secret to the connection's `.env` and keeps that file readable
+/// only by its owner: it holds connection strings with their passwords.
+fn upsert_secret(dir: &Path, key: &str, value: &str) -> Result<()> {
+    http::upsert_dotenv(dir, key, value)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir.join(".env"), fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
 /// The `.env` key a secret environment's value is stored under.
 fn secret_key(env_name: &str) -> String {
     env_name
@@ -590,7 +598,15 @@ fn migrate_legacy_path(file: &mut ConnectionFile) {
     }
 }
 
-pub fn create_connection(root: &Path, name: &str, engine: Engine, value: &str) -> Result<PathBuf> {
+/// Creates the connection folder with a single `default` environment. A
+/// secret value goes to the folder's `.env`, never to `connection.toml`.
+pub fn create_connection(
+    root: &Path,
+    name: &str,
+    engine: Engine,
+    value: &str,
+    secret: bool,
+) -> Result<PathBuf> {
     validate_entry_name(name)?;
     let value = value.trim();
     if value.is_empty() {
@@ -601,13 +617,16 @@ pub fn create_connection(root: &Path, name: &str, engine: Engine, value: &str) -
         bail!("Ya existe {}", folder.display());
     }
     fs::create_dir_all(&folder)?;
+    if secret {
+        upsert_secret(&folder, &secret_key(DEFAULT_ENVIRONMENT), value)?;
+    }
     write_connection_file(
         &folder,
         engine.as_str(),
         vec![EnvironmentFile {
             name: DEFAULT_ENVIRONMENT.to_string(),
-            secret: false,
-            value: Some(value.to_string()),
+            secret,
+            value: (!secret).then(|| value.to_string()),
         }],
     )?;
     Ok(http::canonical_path(&folder))
@@ -686,7 +705,7 @@ pub fn create_environment(
         bail!("Ya existe un entorno \"{name}\"");
     }
     if secret {
-        http::upsert_dotenv(connection_dir, &secret_key(name), value)?;
+        upsert_secret(connection_dir, &secret_key(name), value)?;
         file.environments.push(EnvironmentFile {
             name: name.to_string(),
             secret: true,
@@ -699,6 +718,41 @@ pub fn create_environment(
             value: Some(value.to_string()),
         });
     }
+    save_connection_file(connection_dir, &file)
+}
+
+/// Replaces an environment's value, moving it between `connection.toml`
+/// and `.env` when `secret` changes so it never lingers in the old place.
+pub fn update_environment(
+    connection_dir: &Path,
+    name: &str,
+    value: &str,
+    secret: bool,
+) -> Result<()> {
+    let value = value.trim();
+    if value.is_empty() {
+        bail!("Hace falta un valor");
+    }
+    let mut file = load_connection_file(connection_dir)
+        .ok_or_else(|| anyhow!("No se pudo leer la conexion"))?;
+    migrate_legacy_path(&mut file);
+    let Some(entry) = file
+        .environments
+        .iter_mut()
+        .find(|entry| entry.name == name)
+    else {
+        bail!("El entorno \"{name}\" ya no existe");
+    };
+    if secret {
+        upsert_secret(connection_dir, &secret_key(name), value)?;
+        entry.value = None;
+    } else {
+        if entry.secret {
+            http::remove_dotenv_key(connection_dir, &secret_key(name))?;
+        }
+        entry.value = Some(value.to_string());
+    }
+    entry.secret = secret;
     save_connection_file(connection_dir, &file)
 }
 
@@ -724,7 +778,7 @@ pub fn rename_environment(connection_dir: &Path, old_name: &str, new_name: &str)
     if secret {
         let dotenv = http::read_dotenv(connection_dir);
         if let Some(value) = dotenv.get(&secret_key(old_name)) {
-            http::upsert_dotenv(connection_dir, &secret_key(new_name), value)?;
+            upsert_secret(connection_dir, &secret_key(new_name), value)?;
         }
         http::remove_dotenv_key(connection_dir, &secret_key(old_name))?;
     }
@@ -757,7 +811,7 @@ pub fn duplicate_environment(connection_dir: &Path, name: &str) -> Result<String
     if source.secret {
         let dotenv = http::read_dotenv(connection_dir);
         if let Some(value) = dotenv.get(&secret_key(name)) {
-            http::upsert_dotenv(connection_dir, &secret_key(&candidate), value)?;
+            upsert_secret(connection_dir, &secret_key(&candidate), value)?;
         }
     }
     file.environments.push(EnvironmentFile {
@@ -904,8 +958,14 @@ mod tests {
         let db_path = dir.join("datos.sqlite");
         sql::init_example_db(&db_path).unwrap();
 
-        let created =
-            create_connection(&dir, "local", Engine::Sqlite, &db_path.to_string_lossy()).unwrap();
+        let created = create_connection(
+            &dir,
+            "local",
+            Engine::Sqlite,
+            &db_path.to_string_lossy(),
+            false,
+        )
+        .unwrap();
         assert!(created.join(CONNECTION_FILE).exists());
 
         let renamed = rename_connection(&created, "principal").unwrap();
@@ -929,8 +989,14 @@ mod tests {
         let dir = temp_dir("query-crud");
         let db_path = dir.join("datos.sqlite");
         sql::init_example_db(&db_path).unwrap();
-        let connection_dir =
-            create_connection(&dir, "local", Engine::Sqlite, &db_path.to_string_lossy()).unwrap();
+        let connection_dir = create_connection(
+            &dir,
+            "local",
+            Engine::Sqlite,
+            &db_path.to_string_lossy(),
+            false,
+        )
+        .unwrap();
 
         let created = create_query(&connection_dir, "listar", "SELECT 1;").unwrap();
         assert_eq!(read_query(&created).unwrap(), "SELECT 1;");
@@ -966,7 +1032,14 @@ mod tests {
         let dir = temp_dir("refresh");
         let db_path = dir.join("datos.sqlite");
         sql::init_example_db(&db_path).unwrap();
-        create_connection(&dir, "local", Engine::Sqlite, &db_path.to_string_lossy()).unwrap();
+        create_connection(
+            &dir,
+            "local",
+            Engine::Sqlite,
+            &db_path.to_string_lossy(),
+            false,
+        )
+        .unwrap();
 
         let mut connections = list_connections(&dir);
         connections[0].expanded = true;
@@ -1001,8 +1074,14 @@ mod tests {
         let dir = temp_dir("secret-env");
         let db_path = dir.join("datos.sqlite");
         sql::init_example_db(&db_path).unwrap();
-        let connection_dir =
-            create_connection(&dir, "local", Engine::Sqlite, &db_path.to_string_lossy()).unwrap();
+        let connection_dir = create_connection(
+            &dir,
+            "local",
+            Engine::Sqlite,
+            &db_path.to_string_lossy(),
+            false,
+        )
+        .unwrap();
 
         create_environment(
             &connection_dir,
@@ -1023,12 +1102,79 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_connection_keeps_its_value_out_of_the_toml() {
+        let dir = temp_dir("secret-conn");
+        let value = "postgres://ana:s3cret@host:5432/ventas";
+        let connection_dir =
+            create_connection(&dir, "ventas", Engine::Postgres, value, true).unwrap();
+
+        let toml_text = fs::read_to_string(connection_dir.join(CONNECTION_FILE)).unwrap();
+        assert!(!toml_text.contains("s3cret"));
+
+        let connection = load_connection(&connection_dir).unwrap();
+        assert_eq!(connection.engine, Engine::Postgres);
+        assert!(connection.environments[0].secret);
+        assert_eq!(env_value(&connection, DEFAULT_ENVIRONMENT), value);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(connection_dir.join(".env"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn update_environment_moves_the_value_between_toml_and_dotenv() {
+        let dir = temp_dir("update-env");
+        let connection_dir = create_connection(
+            &dir,
+            "ventas",
+            Engine::Postgres,
+            "postgres://ana:vieja@host/ventas",
+            false,
+        )
+        .unwrap();
+        let toml_path = connection_dir.join(CONNECTION_FILE);
+        assert!(fs::read_to_string(&toml_path).unwrap().contains("vieja"));
+
+        // Plain -> secret: the new value lands in .env only.
+        let secret_value = "postgres://ana:nueva@host/ventas";
+        update_environment(&connection_dir, DEFAULT_ENVIRONMENT, secret_value, true).unwrap();
+        let toml_text = fs::read_to_string(&toml_path).unwrap();
+        assert!(!toml_text.contains("vieja") && !toml_text.contains("nueva"));
+        let connection = load_connection(&connection_dir).unwrap();
+        assert!(connection.environments[0].secret);
+        assert_eq!(env_value(&connection, DEFAULT_ENVIRONMENT), secret_value);
+
+        // Secret -> plain: back in the toml, and gone from .env.
+        let plain_value = "postgres://ana@host/ventas";
+        update_environment(&connection_dir, DEFAULT_ENVIRONMENT, plain_value, false).unwrap();
+        let connection = load_connection(&connection_dir).unwrap();
+        assert!(!connection.environments[0].secret);
+        assert_eq!(env_value(&connection, DEFAULT_ENVIRONMENT), plain_value);
+        assert!(http::read_dotenv(&connection_dir).is_empty());
+
+        assert!(update_environment(&connection_dir, "no-existe", plain_value, false).is_err());
+        assert!(update_environment(&connection_dir, DEFAULT_ENVIRONMENT, "  ", false).is_err());
+    }
+
+    #[test]
     fn rename_duplicate_and_delete_an_environment() {
         let dir = temp_dir("env-crud");
         let db_path = dir.join("datos.sqlite");
         sql::init_example_db(&db_path).unwrap();
-        let connection_dir =
-            create_connection(&dir, "local", Engine::Sqlite, &db_path.to_string_lossy()).unwrap();
+        let connection_dir = create_connection(
+            &dir,
+            "local",
+            Engine::Sqlite,
+            &db_path.to_string_lossy(),
+            false,
+        )
+        .unwrap();
         create_environment(&connection_dir, "staging", "secreta", true).unwrap();
 
         rename_environment(&connection_dir, "staging", "qa").unwrap();
