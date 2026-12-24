@@ -266,7 +266,9 @@ La base se abre en **solo lectura**: el estudio no crea, edita ni guarda nada.
 | `p` | copiar la clave |
 | `u` / `w` | copiar el usuario / la URL |
 | `v` | mostrar u ocultar la clave de la entrada elegida |
-| `Tab` | pasar el foco entre el árbol y el detalle; con el foco en el detalle, `j` / `k` lo desplazan |
+| `Tab` | pasar el foco entre el árbol y el detalle; con el foco en el detalle, `j` / `k` mueven un cursor por sus líneas |
+| `y` o `Enter` (en el detalle) | copiar el valor de la línea elegida |
+| `Shift+Y` | modo selección en el detalle: `h` `j` `k` `l` mueven el cursor, `y` marca el inicio y `y` de nuevo copia; `Esc` sale |
 | `PageDown` / `PageUp` | desplazar el detalle desde cualquier panel |
 | `Shift+1..5` | ajustar la proporción entre paneles |
 | `Shift+0` | pantalla completa del panel enfocado |
@@ -278,8 +280,9 @@ La base se abre en **solo lectura**: el estudio no crea, edita ni guarda nada.
 - La clave maestra no se guarda: vive solo mientras se escribe y se borra de memoria al usarla. En la configuración queda únicamente la ruta de la última base.
 - Las claves y los campos protegidos se ven como `••••••••` hasta apretar `v`, y se vuelven a ocultar al mover el cursor.
 - La búsqueda no mira claves ni campos protegidos, y saltea la papelera.
+- `y` y el modo selección copian solo valores: sin bordes, etiquetas ni relleno, y una línea partida por el ancho del panel sale entera. Un valor oculto no se copia; si se mostró con `v`, se copia y se trata como la clave.
 - Una clave copiada se borra del portapapeles a los 15 segundos, solo si el portapapeles todavía la tiene. Al salir de mdnav se borra en el momento.
-- El estudio se bloquea solo a los 5 minutos sin tocar una tecla, y al cerrarlo.
+- El estudio se bloquea solo a los 5 minutos sin tocar una tecla, y al cerrarlo. Una clave maestra a medio escribir también se borra a los 5 minutos.
 - El contenido de la base no pasa por el preview ni por `mdnav share`.
 
 En Wayland el portapapeles usa `wl-copy` (paquete `wl-clipboard`), que además marca la clave como sensible para los gestores de portapapeles.

@@ -1611,35 +1611,96 @@ fn render_kp_detail(frame: &mut Frame, area: Rect, kp: &KpStudio, status: &str) 
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let detail = kp.detail();
-    let label_width = detail
+    // The studio wraps and scrolls the rows itself: its cursor and its
+    // selection are counted in screen rows, so it has to know the size.
+    kp.set_detail_view(inner.width, inner.height);
+    let rows = kp.detail_rows();
+    let label_width = kp.detail_label_width();
+    let focused = kp.focus == KpFocus::Detail;
+    let selecting = kp.selecting();
+    let (cursor_row, cursor_column) = kp.detail_position();
+    let range = kp.selection_range();
+    let current_line = rows.get(cursor_row).map(|row| row.line);
+
+    let lines: Vec<Line> = rows
         .iter()
-        .map(|line| line.label.chars().count())
-        .max()
-        .unwrap_or(0);
-    let lines: Vec<Line> = detail
-        .into_iter()
-        .map(|line| {
-            let value_style = if line.secret {
-                Style::default().fg(Color::Yellow)
+        .enumerate()
+        .skip(kp.detail_top())
+        .take(usize::from(inner.height))
+        .map(|(index, row)| {
+            let mut style = Style::default().fg(if row.secret {
+                Color::Yellow
             } else {
-                Style::default().fg(Color::White)
+                Color::White
+            });
+            let mut label_style = Style::default().fg(Color::DarkGray);
+            // Outside selection mode the cursor is the whole line.
+            if focused && !selecting && Some(row.line) == current_line {
+                style = style.bg(Color::DarkGray);
+                label_style = Style::default().fg(Color::Gray).bg(Color::DarkGray);
+            }
+
+            let chars: Vec<char> = row.text.chars().collect();
+            let selected = match range {
+                Some((start, end)) if (start.0..=end.0).contains(&index) => {
+                    let from = if index == start.0 { start.1 } else { 0 };
+                    let to = if index == end.0 { end.1 } else { chars.len() };
+                    from.min(chars.len())..to.min(chars.len())
+                }
+                _ => 0..0,
             };
-            Line::from(vec![
-                Span::styled(
-                    format!("{:<label_width$}  ", line.label),
-                    Style::default().fg(Color::DarkGray),
-                ),
-                Span::styled(line.value, value_style),
-            ])
+            let cursor = (focused && selecting && index == cursor_row).then_some(cursor_column);
+
+            let mut spans = vec![Span::styled(
+                format!("{:<label_width$}  ", row.label),
+                label_style,
+            )];
+            spans.extend(kp_value_spans(&chars, style, selected, cursor));
+            Line::from(spans)
         })
         .collect();
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((kp.detail_scroll, 0)),
-        inner,
-    );
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// A detail value as spans: the selected stretch highlighted and, in
+/// selection mode, the character under the cursor reversed. A cursor past
+/// the end of the text shows as a block.
+fn kp_value_spans(
+    chars: &[char],
+    style: Style,
+    selected: std::ops::Range<usize>,
+    cursor: Option<usize>,
+) -> Vec<Span<'static>> {
+    let selected_style = Style::default().fg(Color::Black).bg(Color::LightCyan);
+    let cursor_style = Style::default().fg(Color::Black).bg(Color::Green);
+    let style_at = |index: usize| {
+        if cursor == Some(index) {
+            cursor_style
+        } else if selected.contains(&index) {
+            selected_style
+        } else {
+            style
+        }
+    };
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut run = String::new();
+    let mut run_style = style;
+    for (index, c) in chars.iter().enumerate() {
+        let next = style_at(index);
+        if next != run_style && !run.is_empty() {
+            spans.push(Span::styled(std::mem::take(&mut run), run_style));
+        }
+        run_style = next;
+        run.push(*c);
+    }
+    if !run.is_empty() {
+        spans.push(Span::styled(run, run_style));
+    }
+    if cursor.is_some_and(|column| column >= chars.len()) {
+        spans.push(Span::styled(" ", cursor_style));
+    }
+    spans
 }
 
 /// The master-password prompt. Shows one dot per character typed, never the

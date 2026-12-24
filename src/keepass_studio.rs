@@ -6,6 +6,9 @@
 //!   is wiped when dropped. It is never stored in the config or on disk.
 //! - Passwords and other protected fields are masked unless the user asks
 //!   to see the selected entry, and never reach the preview or `mdnav share`.
+//! - Text is copied from the detail by mdnav itself (`y`, `Shift+Y`), so
+//!   only values travel: no borders, labels or padding. A hidden value is
+//!   never copied that way.
 //! - A copied password is removed from the clipboard after
 //!   [`CLIPBOARD_CLEAR_AFTER`], but only if the clipboard still holds it.
 //! - The database is dropped when the studio locks: on `Shift+L`, on close
@@ -15,6 +18,7 @@
 //! pass through ordinary strings on their way to the screen.
 
 use std::{
+    cell::Cell,
     collections::HashSet,
     fs::File,
     path::{Path, PathBuf},
@@ -67,6 +71,30 @@ pub struct KpDetailLine {
     pub label: String,
     pub value: String,
     pub secret: bool,
+    /// False while `value` is a stand-in for something hidden or empty.
+    copyable: bool,
+}
+
+/// One screen row of the right panel: a [`KpDetailLine`], or a piece of one
+/// that did not fit the panel width.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KpDetailRow {
+    /// Empty on the continuation rows of a wrapped line.
+    pub label: String,
+    pub text: String,
+    pub secret: bool,
+    /// Index of the line this row belongs to.
+    pub line: usize,
+    copyable: bool,
+}
+
+/// `Shift+Y` in the detail: a character cursor, as in the file preview.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct KpSelection {
+    /// Where the selection starts, once `y` marked it.
+    anchor: Option<(usize, usize)>,
+    /// Column to return to after crossing a shorter row.
+    preferred_column: usize,
 }
 
 /// Which panel takes the movement keys, as in the file browser.
@@ -140,7 +168,15 @@ pub struct KpStudio {
     pub filtering: bool,
     /// Show the protected values of the selected entry. Reset on every move.
     pub reveal: bool,
-    pub detail_scroll: u16,
+    /// Row and column of the cursor in the detail panel.
+    detail_cursor: usize,
+    detail_column: usize,
+    /// First detail row on screen.
+    detail_scroll: usize,
+    selection: Option<KpSelection>,
+    /// Width and height the detail panel was last drawn at. Wrapping and
+    /// scrolling depend on them, and only the renderer knows them.
+    detail_view: Cell<(u16, u16)>,
     pub focus: KpFocus,
     /// Show only the focused panel (`Shift+0`). It follows the focus.
     pub fullscreen: bool,
@@ -192,7 +228,7 @@ impl KpStudio {
         self.filter.clear();
         self.filtering = false;
         self.reveal = false;
-        self.detail_scroll = 0;
+        self.reset_detail();
         self.focus = KpFocus::Tree;
         self.opening = None;
         self.unlock = None;
@@ -283,6 +319,13 @@ impl KpStudio {
             self.lock();
             status = Some(String::from("KeePass bloqueado por inactividad"));
         }
+        // A master password left half typed is not kept around either.
+        if let Some(unlock) = self.unlock.as_mut().filter(|_| idle) {
+            if unlock.typed_chars() > 0 {
+                unlock.input.zeroize();
+                status = Some(String::from("Clave sin enviar borrada por inactividad"));
+            }
+        }
 
         status
     }
@@ -303,6 +346,9 @@ impl KpStudio {
         }
         if self.filtering {
             return self.handle_filter_key(key);
+        }
+        if self.selection.is_some() {
+            return self.handle_selection_key(key);
         }
         self.handle_browse_key(key)
     }
@@ -395,7 +441,7 @@ impl KpStudio {
         self.rows = rows;
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
         self.reveal = false;
-        self.detail_scroll = 0;
+        self.reset_detail();
     }
 
     fn handle_filter_key(&mut self, key: KeyEvent) -> KpOutcome {
@@ -451,8 +497,9 @@ impl KpStudio {
             KeyCode::Char('#') => self.set_split_level(3),
             KeyCode::Char('$') => self.set_split_level(4),
             KeyCode::Char('%') => self.set_split_level(5),
-            KeyCode::PageDown => self.scroll_detail(5),
-            KeyCode::PageUp => self.scroll_detail(-5),
+            KeyCode::PageDown => self.page_detail(5),
+            KeyCode::PageUp => self.page_detail(-5),
+            KeyCode::Char('Y') => self.start_selection(),
             KeyCode::Char('/') => {
                 self.focus = KpFocus::Tree;
                 self.filtering = true;
@@ -487,22 +534,221 @@ impl KpStudio {
         }
     }
 
-    /// Movement while the detail has the focus: the same keys scroll it and
-    /// the selected entry stays put.
+    /// Movement while the detail has the focus: the same keys move a row
+    /// cursor there and the selected entry stays put.
     fn handle_detail_key(&mut self, key: KeyEvent) -> KpOutcome {
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down => self.scroll_detail(1),
-            KeyCode::Char('k') | KeyCode::Up => self.scroll_detail(-1),
-            KeyCode::Home => self.scroll_detail(i16::MIN),
-            KeyCode::End => self.scroll_detail(i16::MAX),
+            KeyCode::Char('j') | KeyCode::Down => self.move_detail_cursor(1),
+            KeyCode::Char('k') | KeyCode::Up => self.move_detail_cursor(-1),
+            KeyCode::Home => self.move_detail_cursor(isize::MIN),
+            KeyCode::End => self.move_detail_cursor(isize::MAX),
+            KeyCode::Char('y') | KeyCode::Enter => self.copy_detail_line(),
             _ => KpOutcome::Stay,
         }
     }
 
-    fn scroll_detail(&mut self, delta: i16) -> KpOutcome {
-        let last = u16::try_from(self.detail().len().saturating_sub(1)).unwrap_or(u16::MAX);
-        self.detail_scroll = self.detail_scroll.saturating_add_signed(delta).min(last);
+    /// Selection mode: the keys of the file preview's `Shift+Y`.
+    fn handle_selection_key(&mut self, key: KeyEvent) -> KpOutcome {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('Y') => {
+                self.selection = None;
+                self.detail_column = 0;
+                KpOutcome::Status(String::from("Seleccion cerrada"))
+            }
+            KeyCode::Char('y') => self.mark_or_copy_selection(),
+            KeyCode::Char('h') | KeyCode::Left => self.move_detail_column(-1),
+            KeyCode::Char('l') | KeyCode::Right => self.move_detail_column(1),
+            KeyCode::Char('j') | KeyCode::Down => self.move_detail_cursor(1),
+            KeyCode::Char('k') | KeyCode::Up => self.move_detail_cursor(-1),
+            KeyCode::Home => self.move_detail_column(isize::MIN),
+            KeyCode::End => self.move_detail_column(isize::MAX),
+            _ => KpOutcome::Stay,
+        }
+    }
+
+    fn reset_detail(&mut self) {
+        self.detail_cursor = 0;
+        self.detail_column = 0;
+        self.detail_scroll = 0;
+        self.selection = None;
+    }
+
+    /// Rows the detail panel shows at once. Unknown until the first draw:
+    /// then nothing needs to scroll.
+    fn view_height(&self) -> usize {
+        match self.detail_view.get().1 {
+            0 => usize::MAX,
+            height => usize::from(height),
+        }
+    }
+
+    fn row_len(&self, rows: &[KpDetailRow]) -> usize {
+        rows.get(self.detail_cursor)
+            .map_or(0, |row| row.text.chars().count())
+    }
+
+    fn move_detail_cursor(&mut self, delta: isize) -> KpOutcome {
+        let rows = self.detail_rows();
+        let last = rows.len().saturating_sub(1);
+        self.detail_cursor = self.detail_cursor.saturating_add_signed(delta).min(last);
+        let preferred = self
+            .selection
+            .map_or(0, |selection| selection.preferred_column);
+        self.detail_column = preferred.min(self.row_len(&rows));
+
+        let height = self.view_height();
+        if self.detail_cursor < self.detail_scroll {
+            self.detail_scroll = self.detail_cursor;
+        } else if self.detail_cursor - self.detail_scroll >= height {
+            self.detail_scroll = self.detail_cursor + 1 - height;
+        }
         KpOutcome::Stay
+    }
+
+    fn move_detail_column(&mut self, delta: isize) -> KpOutcome {
+        let len = self.row_len(&self.detail_rows());
+        self.detail_column = self.detail_column.saturating_add_signed(delta).min(len);
+        if let Some(selection) = self.selection.as_mut() {
+            selection.preferred_column = self.detail_column;
+        }
+        KpOutcome::Stay
+    }
+
+    /// `PageDown` / `PageUp`. With the detail focused the cursor jumps; from
+    /// the tree the panel scrolls and the cursor is kept inside the view.
+    fn page_detail(&mut self, delta: isize) -> KpOutcome {
+        if self.focus == KpFocus::Detail {
+            return self.move_detail_cursor(delta);
+        }
+        let rows = self.detail_rows().len();
+        let height = self.view_height();
+        let top = rows.saturating_sub(height.min(rows));
+        self.detail_scroll = self.detail_scroll.saturating_add_signed(delta).min(top);
+        let bottom = self
+            .detail_scroll
+            .saturating_add(height - 1)
+            .min(rows.saturating_sub(1));
+        self.detail_cursor = self.detail_cursor.clamp(self.detail_scroll, bottom);
+        self.detail_column = 0;
+        KpOutcome::Stay
+    }
+
+    fn start_selection(&mut self) -> KpOutcome {
+        if self.detail_rows().is_empty() {
+            return KpOutcome::Status(String::from("No hay contenido para seleccionar"));
+        }
+        self.focus = KpFocus::Detail;
+        self.selection = Some(KpSelection::default());
+        self.detail_column = 0;
+        KpOutcome::Status(String::from(
+            "Seleccion: y marca el inicio, mover extiende, y copia",
+        ))
+    }
+
+    fn mark_or_copy_selection(&mut self) -> KpOutcome {
+        let position = (self.detail_cursor, self.detail_column);
+        match self.selection.as_mut() {
+            Some(selection) if selection.anchor.is_none() => {
+                selection.anchor = Some(position);
+                return KpOutcome::Status(String::from(
+                    "Seleccion marcada: mover extiende, y copia",
+                ));
+            }
+            Some(_) => {}
+            None => return KpOutcome::Stay,
+        }
+        let picked = self.selected_text();
+        if let Some(selection) = self.selection.as_mut() {
+            selection.anchor = None;
+        }
+        match picked {
+            Some((text, secret)) => self.copy_text(text, secret, "seleccion"),
+            None => KpOutcome::Status(String::from("No hay texto para copiar")),
+        }
+    }
+
+    /// The selected text: values only. Pieces of a wrapped line are joined
+    /// back together, separate lines get a line break, and rows that show a
+    /// stand-in for a hidden value contribute nothing. The flag tells
+    /// whether a protected value is part of it.
+    fn selected_text(&self) -> Option<(Zeroizing<String>, bool)> {
+        let (start, end) = self.selection_range()?;
+        let rows = self.detail_rows();
+        let mut text = Zeroizing::new(String::new());
+        let mut secret = false;
+        let mut previous_line = None;
+        for (index, row) in rows.iter().enumerate().take(end.0 + 1).skip(start.0) {
+            if !row.copyable {
+                continue;
+            }
+            let chars: Vec<char> = row.text.chars().collect();
+            let from = if index == start.0 {
+                start.1.min(chars.len())
+            } else {
+                0
+            };
+            let to = if index == end.0 {
+                end.1.min(chars.len())
+            } else {
+                chars.len()
+            };
+            if previous_line.is_some_and(|line| line != row.line) {
+                text.push('\n');
+            }
+            text.extend(&chars[from..to]);
+            previous_line = Some(row.line);
+            secret |= row.secret;
+        }
+        (!text.is_empty()).then_some((text, secret))
+    }
+
+    /// The whole value of the line under the detail cursor, wrapped or not.
+    fn detail_line_text(&self) -> Result<(Zeroizing<String>, bool), &'static str> {
+        let rows = self.detail_rows();
+        let Some(current) = rows.get(self.detail_cursor) else {
+            return Err("No hay nada para copiar");
+        };
+        if !current.copyable {
+            return Err("Campo oculto: v lo muestra, p copia la clave");
+        }
+        let text: String = rows
+            .iter()
+            .filter(|row| row.line == current.line)
+            .map(|row| row.text.as_str())
+            .collect();
+        if text.is_empty() {
+            return Err("El campo esta vacio");
+        }
+        Ok((Zeroizing::new(text), current.secret))
+    }
+
+    fn copy_detail_line(&mut self) -> KpOutcome {
+        match self.detail_line_text() {
+            Ok((text, secret)) => self.copy_text(text, secret, "campo"),
+            Err(reason) => KpOutcome::Status(String::from(reason)),
+        }
+    }
+
+    /// Puts `value` on the clipboard. A protected value gets the same
+    /// treatment as the password: flagged sensitive and cleared on a timer.
+    fn copy_text(&mut self, value: Zeroizing<String>, secret: bool, what: &str) -> KpOutcome {
+        if !clipboard::set(&value, secret) {
+            return KpOutcome::Status(String::from("No se pudo acceder al portapapeles"));
+        }
+        if secret {
+            self.clipboard = Some(PendingClear {
+                secret: value,
+                clear_at: Instant::now() + CLIPBOARD_CLEAR_AFTER,
+            });
+            KpOutcome::Status(format!(
+                "Copiado: {what}. Se borra del portapapeles en {} s",
+                CLIPBOARD_CLEAR_AFTER.as_secs()
+            ))
+        } else {
+            // The clipboard no longer holds a password: nothing to clear.
+            self.clipboard = None;
+            KpOutcome::Status(format!("Copiado: {what}"))
+        }
     }
 
     fn toggle_focus(&mut self) -> KpOutcome {
@@ -534,7 +780,7 @@ impl KpStudio {
         let last = self.rows.len().saturating_sub(1);
         self.cursor = self.cursor.saturating_add_signed(delta).min(last);
         self.reveal = false;
-        self.detail_scroll = 0;
+        self.reset_detail();
         KpOutcome::Stay
     }
 
@@ -592,7 +838,7 @@ impl KpStudio {
         if let Some(index) = parent {
             self.cursor = index;
             self.reveal = false;
-            self.detail_scroll = 0;
+            self.reset_detail();
         }
         KpOutcome::Stay
     }
@@ -602,6 +848,9 @@ impl KpStudio {
             return KpOutcome::Status(String::from("Elegi una entrada"));
         }
         self.reveal = !self.reveal;
+        // Hidden and shown values wrap differently: keep the cursor on a row.
+        self.selection = None;
+        self.move_detail_cursor(0);
         KpOutcome::Status(String::from(if self.reveal {
             "Clave visible. v la oculta"
         } else {
@@ -626,24 +875,7 @@ impl KpStudio {
         let Some(value) = value.filter(|text| !text.is_empty()) else {
             return KpOutcome::Status(format!("La entrada no tiene {name}"));
         };
-        let secret = field == CopyField::Password;
-        if !clipboard::set(&value, secret) {
-            return KpOutcome::Status(String::from("No se pudo acceder al portapapeles"));
-        }
-        if secret {
-            self.clipboard = Some(PendingClear {
-                secret: value,
-                clear_at: Instant::now() + CLIPBOARD_CLEAR_AFTER,
-            });
-            KpOutcome::Status(format!(
-                "Clave copiada. Se borra del portapapeles en {} s",
-                CLIPBOARD_CLEAR_AFTER.as_secs()
-            ))
-        } else {
-            // The clipboard no longer holds the password: nothing to clear.
-            self.clipboard = None;
-            KpOutcome::Status(format!("Copiado: {name}"))
-        }
+        self.copy_text(value, field == CopyField::Password, name)
     }
 
     /// Empties the clipboard if it still holds the password this studio put
@@ -658,6 +890,77 @@ impl KpStudio {
             clipboard::clear();
         }
         still_ours
+    }
+
+    /// Called by the renderer with the inner size of the detail panel.
+    pub fn set_detail_view(&self, width: u16, height: u16) {
+        self.detail_view.set((width, height));
+    }
+
+    /// Width of the label column of the detail panel.
+    pub fn detail_label_width(&self) -> usize {
+        label_width(&self.detail())
+    }
+
+    /// The detail panel as screen rows: every line wrapped to the width the
+    /// panel was last drawn at.
+    pub fn detail_rows(&self) -> Vec<KpDetailRow> {
+        let lines = self.detail();
+        let width = usize::from(self.detail_view.get().0);
+        let room = width.saturating_sub(label_width(&lines) + 2);
+        // Not drawn yet, or too narrow to wrap sensibly: leave lines whole.
+        let wrap = if room == 0 { usize::MAX } else { room };
+
+        let mut rows = Vec::new();
+        for (index, line) in lines.into_iter().enumerate() {
+            let chars: Vec<char> = line.value.chars().collect();
+            let mut pieces: Vec<String> = chars
+                .chunks(wrap)
+                .map(|piece| piece.iter().collect())
+                .collect();
+            if pieces.is_empty() {
+                pieces.push(String::new());
+            }
+            for (piece, text) in pieces.into_iter().enumerate() {
+                rows.push(KpDetailRow {
+                    label: if piece == 0 {
+                        line.label.clone()
+                    } else {
+                        String::new()
+                    },
+                    text,
+                    secret: line.secret,
+                    line: index,
+                    copyable: line.copyable,
+                });
+            }
+        }
+        rows
+    }
+
+    /// Row and column of the detail cursor.
+    pub fn detail_position(&self) -> (usize, usize) {
+        (self.detail_cursor, self.detail_column)
+    }
+
+    /// First detail row on screen.
+    pub fn detail_top(&self) -> usize {
+        self.detail_scroll
+    }
+
+    pub fn selecting(&self) -> bool {
+        self.selection.is_some()
+    }
+
+    /// Start and end (row, column) of the marked selection, in order.
+    pub fn selection_range(&self) -> Option<((usize, usize), (usize, usize))> {
+        let anchor = self.selection?.anchor?;
+        let cursor = (self.detail_cursor, self.detail_column);
+        Some(if anchor <= cursor {
+            (anchor, cursor)
+        } else {
+            (cursor, anchor)
+        })
     }
 
     /// The right panel for the selected row.
@@ -704,9 +1007,14 @@ impl KpStudio {
             .clipboard_seconds_left()
             .map(|seconds| format!("clave en portapapeles {seconds} s · "))
             .unwrap_or_default();
+        if self.selection.is_some() {
+            return format!(
+                "KEEPASS  {countdown}SELECCION  h/j/k/l mover · y marca el inicio, y de nuevo copia · Esc sale"
+            );
+        }
         let movement = match self.focus {
             KpFocus::Tree => "j/k mover · Enter grupo",
-            KpFocus::Detail => "j/k desplazar",
+            KpFocus::Detail => "j/k mover · y copia el campo · Shift+Y seleccionar",
         };
         format!(
             "KEEPASS  {countdown}{movement} · Tab panel · / buscar · p clave · u usuario · w URL · v ver · Shift+L bloquear · Esc"
@@ -862,11 +1170,20 @@ fn entry_matches(entry: &Entry, needle: &str) -> bool {
             .any(|tag| tag.to_lowercase().contains(needle))
 }
 
+fn label_width(lines: &[KpDetailLine]) -> usize {
+    lines
+        .iter()
+        .map(|line| line.label.chars().count())
+        .max()
+        .unwrap_or(0)
+}
+
 fn plain_line(label: &str, value: &str) -> KpDetailLine {
     KpDetailLine {
         label: label.to_string(),
         value: value.to_string(),
         secret: false,
+        copyable: true,
     }
 }
 
@@ -881,6 +1198,7 @@ fn secret_line(label: &str, value: &str, reveal: bool) -> KpDetailLine {
             String::from(MASK)
         },
         secret: true,
+        copyable: reveal && !value.is_empty(),
     }
 }
 
@@ -1248,13 +1566,13 @@ mod tests {
         assert_eq!(studio.focus, KpFocus::Detail);
         studio.handle_key(key(KeyCode::Char('j')));
         assert_eq!(studio.cursor, cursor, "the selected entry stays put");
-        assert_eq!(studio.detail_scroll, 1);
+        assert_eq!(studio.detail_position(), (1, 0));
         studio.handle_key(key(KeyCode::End));
-        assert_eq!(usize::from(studio.detail_scroll), studio.detail().len() - 1);
+        assert_eq!(studio.detail_position().0, studio.detail().len() - 1);
         studio.handle_key(key(KeyCode::Char('j')));
-        assert_eq!(usize::from(studio.detail_scroll), studio.detail().len() - 1);
+        assert_eq!(studio.detail_position().0, studio.detail().len() - 1);
         studio.handle_key(key(KeyCode::Home));
-        assert_eq!(studio.detail_scroll, 0);
+        assert_eq!(studio.detail_position(), (0, 0));
 
         // Copy and reveal work from either panel.
         studio.handle_key(key(KeyCode::Char('v')));
@@ -1264,6 +1582,192 @@ mod tests {
         assert_eq!(studio.focus, KpFocus::Tree);
         studio.handle_key(key(KeyCode::Char('j')));
         assert_eq!(studio.cursor, cursor + 1);
+    }
+
+    /// Servidor's detail, hidden: 0 Titulo · 1 Usuario · 2 Clave · 3 URL ·
+    /// 4 Tags · 5-6 Notas · 7 PIN.
+    fn on_server_detail() -> KpStudio {
+        let mut studio = unlocked();
+        select(&mut studio, "Servidor");
+        studio.handle_key(key(KeyCode::Tab));
+        studio
+    }
+
+    fn press(studio: &mut KpStudio, keys: &str) {
+        for c in keys.chars() {
+            studio.handle_key(key(KeyCode::Char(c)));
+        }
+    }
+
+    fn line_text(studio: &KpStudio) -> Result<(String, bool), &'static str> {
+        studio
+            .detail_line_text()
+            .map(|(text, secret)| (text.to_string(), secret))
+    }
+
+    fn picked(studio: &KpStudio) -> Option<(String, bool)> {
+        studio
+            .selected_text()
+            .map(|(text, secret)| (text.to_string(), secret))
+    }
+
+    #[test]
+    fn y_takes_the_value_under_the_cursor_and_nothing_else() {
+        let mut studio = on_server_detail();
+        press(&mut studio, "j");
+        assert_eq!(line_text(&studio), Ok((String::from("admin"), false)));
+        press(&mut studio, "jj");
+        assert_eq!(
+            line_text(&studio),
+            Ok((String::from("https://interno.example"), false))
+        );
+    }
+
+    #[test]
+    fn a_hidden_value_is_not_copied_until_it_is_shown() {
+        let mut studio = on_server_detail();
+        press(&mut studio, "jj");
+        assert!(line_text(&studio).is_err(), "the password row is masked");
+
+        press(&mut studio, "v");
+        assert_eq!(
+            line_text(&studio),
+            Ok((String::from("s3creta-servidor"), true)),
+            "shown, it copies and is flagged as a secret"
+        );
+    }
+
+    #[test]
+    fn a_wrapped_value_is_copied_whole() {
+        let mut studio = on_server_detail();
+        // "Usuario" is the widest label: 7 + 2 of gap + 10 for the value.
+        studio.set_detail_view(19, 40);
+        let url: Vec<String> = studio
+            .detail_rows()
+            .into_iter()
+            .filter(|row| row.line == 3)
+            .map(|row| format!("{}|{}", row.label, row.text))
+            .collect();
+        assert_eq!(url, ["URL|https://in", "|terno.exam", "|ple"]);
+
+        press(&mut studio, "jjj");
+        assert_eq!(
+            line_text(&studio),
+            Ok((String::from("https://interno.example"), false))
+        );
+        press(&mut studio, "j");
+        assert_eq!(
+            line_text(&studio),
+            Ok((String::from("https://interno.example"), false)),
+            "any piece of the wrapped line gives the whole value"
+        );
+    }
+
+    #[test]
+    fn selection_copies_values_only_and_skips_hidden_rows() {
+        let mut studio = on_server_detail();
+        press(&mut studio, "jY");
+        assert!(studio.selecting());
+        assert_eq!(picked(&studio), None, "nothing marked yet");
+
+        // From the start of "admin", across the masked password, to "https".
+        press(&mut studio, "yjjlllll");
+        assert_eq!(studio.selection_range(), Some(((1, 0), (3, 5))));
+        assert_eq!(picked(&studio), Some((String::from("admin\nhttps"), false)));
+    }
+
+    #[test]
+    fn selection_keeps_line_breaks_but_not_wrapping() {
+        let mut studio = on_server_detail();
+        press(&mut studio, "jjjjjYy");
+        studio.handle_key(key(KeyCode::Down));
+        studio.handle_key(key(KeyCode::End));
+        assert_eq!(
+            picked(&studio),
+            Some((String::from("linea uno\nlinea dos"), false))
+        );
+
+        // The same URL, now broken in three rows by a narrow panel.
+        let mut studio = on_server_detail();
+        studio.set_detail_view(19, 40);
+        press(&mut studio, "jjjYlllllyjj");
+        studio.handle_key(key(KeyCode::End));
+        assert_eq!(
+            picked(&studio),
+            Some((String::from("://interno.example"), false))
+        );
+    }
+
+    #[test]
+    fn selecting_a_shown_password_flags_it_as_a_secret() {
+        let mut studio = on_server_detail();
+        press(&mut studio, "vjjYy");
+        studio.handle_key(key(KeyCode::End));
+        assert_eq!(
+            picked(&studio),
+            Some((String::from("s3creta-servidor"), true))
+        );
+    }
+
+    #[test]
+    fn selection_works_backwards_and_esc_leaves_it() {
+        let mut studio = on_server_detail();
+        press(&mut studio, "jYlllllyhhh");
+        assert_eq!(picked(&studio), Some((String::from("min"), false)));
+
+        studio.handle_key(key(KeyCode::Esc));
+        assert!(!studio.selecting());
+        assert!(studio.active, "Esc left the selection, not the studio");
+        assert_eq!(studio.focus, KpFocus::Detail);
+    }
+
+    #[test]
+    fn shift_y_from_the_tree_moves_to_the_detail() {
+        let mut studio = unlocked();
+        select(&mut studio, "Servidor");
+        press(&mut studio, "Y");
+        assert_eq!(studio.focus, KpFocus::Detail);
+        assert!(studio.selecting());
+    }
+
+    #[test]
+    fn the_detail_scrolls_to_keep_its_cursor_in_view() {
+        let mut studio = on_server_detail();
+        studio.set_detail_view(60, 3);
+        press(&mut studio, "jjjj");
+        assert_eq!(studio.detail_position().0, 4);
+        assert_eq!(studio.detail_top(), 2);
+        press(&mut studio, "kkkk");
+        assert_eq!(studio.detail_top(), 0);
+
+        // From the tree, PageDown scrolls and drags the cursor along.
+        studio.handle_key(key(KeyCode::Tab));
+        studio.handle_key(key(KeyCode::PageDown));
+        assert_eq!(studio.detail_top(), 5);
+        assert_eq!(studio.detail_position().0, 5);
+    }
+
+    #[test]
+    fn moving_in_the_tree_resets_the_detail() {
+        let mut studio = on_server_detail();
+        press(&mut studio, "jjY");
+        studio.handle_key(key(KeyCode::Esc));
+        studio.handle_key(key(KeyCode::Tab));
+        press(&mut studio, "j");
+        assert_eq!(studio.detail_position(), (0, 0));
+        assert!(!studio.selecting());
+    }
+
+    #[test]
+    fn a_half_typed_password_is_wiped_when_idle() {
+        let mut studio = KpStudio::default();
+        studio.open(Path::new("prueba.kdbx"));
+        press(&mut studio, "abc");
+        assert_eq!(studio.poll(), None);
+        assert_eq!(studio.unlock.as_ref().map(KpUnlock::typed_chars), Some(3));
+
+        assert!(studio.poll_with(Duration::ZERO).is_some());
+        assert_eq!(studio.unlock.as_ref().map(KpUnlock::typed_chars), Some(0));
     }
 
     #[test]
