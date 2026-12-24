@@ -15,27 +15,34 @@ fi
 
 cleanup() {
   rm -rf "$TMP_DIR"
+  rm -f "$INSTALL_DIR/.mdnav.new.$$"
 }
 trap cleanup EXIT
 
+# Direct release URLs, not the REST API: the API allows only 60 anonymous
+# requests per hour per IP and answers 403 once they run out.
 if [[ "$VERSION" == "latest" ]]; then
-  RELEASE_API="https://api.github.com/repos/$REPO/releases/latest"
+  DOWNLOAD_URL="https://github.com/$REPO/releases/latest/download/mdnav-linux-x86_64.tar.gz"
 else
-  RELEASE_API="https://api.github.com/repos/$REPO/releases/tags/$VERSION"
+  DOWNLOAD_URL="https://github.com/$REPO/releases/download/$VERSION/mdnav-linux-x86_64.tar.gz"
 fi
 
-DOWNLOAD_URL="$(curl -fsSL "$RELEASE_API" | grep browser_download_url | grep mdnav-linux-x86_64.tar.gz | cut -d '"' -f 4 | head -n 1)"
-
-if [[ -z "$DOWNLOAD_URL" ]]; then
-  echo "No se encontro el asset mdnav-linux-x86_64.tar.gz en la release solicitada." >&2
+if ! curl -fsSL "$DOWNLOAD_URL" -o "$ARCHIVE_PATH"; then
+  echo "No se pudo descargar mdnav-linux-x86_64.tar.gz de la release solicitada ($VERSION)." >&2
+  echo "URL: $DOWNLOAD_URL" >&2
   exit 1
 fi
 
 mkdir -p "$INSTALL_DIR"
-curl -fsSL "$DOWNLOAD_URL" -o "$ARCHIVE_PATH"
 tar -xzf "$ARCHIVE_PATH" -C "$TMP_DIR"
-cp "$TMP_DIR/mdnav" "$INSTALL_DIR/mdnav"
-chmod +x "$INSTALL_DIR/mdnav"
+
+# Copy next to the target and rename over it: writing into a binary that is
+# running fails with "Text file busy", but replacing it by rename works, so
+# an update goes through even with mdnav open in another terminal.
+STAGED_PATH="$INSTALL_DIR/.mdnav.new.$$"
+cp "$TMP_DIR/mdnav" "$STAGED_PATH"
+chmod +x "$STAGED_PATH"
+mv -f "$STAGED_PATH" "$INSTALL_DIR/mdnav"
 
 case ":$PATH:" in
   *":$INSTALL_DIR:"*)
@@ -71,7 +78,7 @@ if [[ -n "$RC_FILE" ]]; then
   if [ -t 0 ]; then
     read -r -p "Instalar shell hook para $SHELL_NAME (cd automatico con Shift+G)? [s/N] " resp
   else
-    read -r -p "Instalar shell hook para $SHELL_NAME (cd automatico con Shift+G)? [s/N] " resp </dev/tty 2>/dev/null || resp="n"
+    { read -r -p "Instalar shell hook para $SHELL_NAME (cd automatico con Shift+G)? [s/N] " resp </dev/tty; } 2>/dev/null || resp="n"
   fi
   if [[ "$resp" == "s" || "$resp" == "S" ]]; then
     HOOK_LINE="source <(\"$INSTALL_DIR/mdnav\" --shell-hook $SHELL_NAME)"
