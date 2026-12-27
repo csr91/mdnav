@@ -285,7 +285,7 @@ La base se abre en **solo lectura**: el estudio no crea, edita ni guarda nada.
 - El estudio se bloquea solo a los 5 minutos sin tocar una tecla, y al cerrarlo. Una clave maestra a medio escribir también se borra a los 5 minutos.
 - El contenido de la base no pasa por el preview ni por `mdnav share`.
 
-En Wayland el portapapeles usa `wl-copy` (paquete `wl-clipboard`), que además marca la clave como sensible para los gestores de portapapeles.
+En Wayland todas las copias de mdnav (también `:copypath`) usan `wl-copy` (paquete `wl-clipboard`), así el texto sigue disponible al salir; las claves además se marcan como sensibles para los gestores de portapapeles.
 
 **Fuera de alcance por ahora:** crear o editar entradas, bases que se abren con archivo de clave o YubiKey, códigos TOTP y adjuntos.
 

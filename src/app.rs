@@ -7,10 +7,10 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use arboard::Clipboard;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 
 use crate::{
+    clipboard,
     config::{config_path, trash_dir, AppConfig, TreeInfoMode, TreeSortMode},
     docs::{
         collect_dir_tree, collect_markdown_tree, copy_path, has_subdirs, is_keepass_file,
@@ -544,7 +544,7 @@ impl App {
                     return Ok(());
                 }
                 KeyCode::Char('y' | 'Y') if self.focus == Focus::Preview => {
-                    let copied = copy_to_clipboard(&self.json_viewer_pretty).unwrap_or(false);
+                    let copied = clipboard::set(&self.json_viewer_pretty, false);
                     self.status =
                         if self.json_viewer_processed && self.json_viewer_error.is_none() && copied
                         {
@@ -1128,7 +1128,7 @@ impl App {
             return Ok(());
         };
         let opened = open_url_in_browser(&url)?;
-        let copied = copy_to_clipboard(&url).unwrap_or(false);
+        let copied = clipboard::set(&url, false);
         self.status = if opened && copied {
             format!("Link abierto y copiado: {url}")
         } else if opened {
@@ -1460,7 +1460,7 @@ impl App {
             text.extend(&chars[col_start..col_end]);
         }
 
-        let copied = copy_to_clipboard(&text).unwrap_or(false);
+        let copied = clipboard::set(&text, false);
         if let Some(s) = self.selection.as_mut() {
             s.anchored = false;
             s.anchor = s.cursor;
@@ -1482,7 +1482,7 @@ impl App {
             return Ok(());
         };
         let path_str = target.display().to_string();
-        let copied = copy_to_clipboard(&path_str).unwrap_or(false);
+        let copied = clipboard::set(&path_str, false);
         self.status = if copied {
             format!("Path copied: {path_str}")
         } else {
@@ -2161,7 +2161,7 @@ impl App {
                     None,
                 )?;
                 let opened = open_url_in_browser(&share_url)?;
-                let copied = copy_to_clipboard(&share_url).unwrap_or(false);
+                let copied = clipboard::set(&share_url, false);
                 self.web_link_popup = Some(share_url.clone());
                 self.overlay = Overlay::WebLink;
                 self.status = if copied && opened {
@@ -4295,7 +4295,7 @@ Elegi un environment con e en el estudio, o con :@http env.",
             self.status = String::from("La response no tiene body de texto");
             return Ok(());
         }
-        self.status = if copy_to_clipboard(&body)? {
+        self.status = if clipboard::set(&body, false) {
             format!("Body copiado ({})", http::format_size(body.len()))
         } else {
             String::from("No se pudo acceder al portapapeles")
@@ -6485,16 +6485,6 @@ pub(crate) fn open_url_in_browser(url: &str) -> Result<bool> {
 
     #[allow(unreachable_code)]
     Ok(false)
-}
-
-pub(crate) fn copy_to_clipboard(value: &str) -> Result<bool> {
-    let mut clipboard = match Clipboard::new() {
-        Ok(clipboard) => clipboard,
-        Err(_) => return Ok(false),
-    };
-
-    clipboard.set_text(value.to_string())?;
-    Ok(true)
 }
 
 fn response_summary(response: &HttpResponse) -> String {

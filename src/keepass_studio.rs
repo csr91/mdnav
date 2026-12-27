@@ -35,6 +35,8 @@ use keepass::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::clipboard;
+
 /// How long a copied password stays in the clipboard.
 pub const CLIPBOARD_CLEAR_AFTER: Duration = Duration::from_secs(15);
 /// The studio locks itself after this long without a key press.
@@ -1253,106 +1255,6 @@ fn entry_detail(entry: &Entry, reveal: bool) -> Vec<KpDetailLine> {
         }
     }
     lines
-}
-
-/// Clipboard access for secrets. On Wayland it goes through `wl-copy`, which
-/// keeps serving the selection after mdnav moves on and can flag it as
-/// sensitive for clipboard managers; elsewhere it falls back to `arboard`.
-mod clipboard {
-    use zeroize::Zeroizing;
-
-    pub fn set(value: &str, sensitive: bool) -> bool {
-        #[cfg(target_os = "linux")]
-        if wayland::available() && wayland::copy(value, sensitive) {
-            return true;
-        }
-        let _ = sensitive;
-        crate::app::copy_to_clipboard(value).unwrap_or(false)
-    }
-
-    pub fn get() -> Option<Zeroizing<String>> {
-        #[cfg(target_os = "linux")]
-        if wayland::available() {
-            if let Some(text) = wayland::paste() {
-                return Some(text);
-            }
-        }
-        let text = arboard::Clipboard::new().ok()?.get_text().ok()?;
-        Some(Zeroizing::new(text))
-    }
-
-    pub fn clear() {
-        #[cfg(target_os = "linux")]
-        if wayland::available() && wayland::clear() {
-            return;
-        }
-        if let Ok(mut clipboard) = arboard::Clipboard::new() {
-            let _ = clipboard.clear();
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    mod wayland {
-        use std::{
-            io::Write,
-            process::{Command, Stdio},
-        };
-
-        use zeroize::Zeroizing;
-
-        pub fn available() -> bool {
-            std::env::var_os("WAYLAND_DISPLAY").is_some()
-        }
-
-        /// `--sensitive` is recent; older `wl-copy` rejects it, so retry bare.
-        pub fn copy(value: &str, sensitive: bool) -> bool {
-            (sensitive && run_copy(&["--sensitive"], value)) || run_copy(&[], value)
-        }
-
-        /// The value goes through stdin: an argument would be visible to
-        /// every process on the machine.
-        fn run_copy(args: &[&str], value: &str) -> bool {
-            let Ok(mut child) = Command::new("wl-copy")
-                .args(args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            else {
-                return false;
-            };
-            let wrote = child
-                .stdin
-                .take()
-                .is_some_and(|mut stdin| stdin.write_all(value.as_bytes()).is_ok());
-            let finished = child.wait().is_ok_and(|status| status.success());
-            wrote && finished
-        }
-
-        pub fn paste() -> Option<Zeroizing<String>> {
-            let output = Command::new("wl-paste")
-                .arg("--no-newline")
-                .stderr(Stdio::null())
-                .output()
-                .ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            let bytes = Zeroizing::new(output.stdout);
-            std::str::from_utf8(&bytes)
-                .ok()
-                .map(|text| Zeroizing::new(text.to_string()))
-        }
-
-        pub fn clear() -> bool {
-            Command::new("wl-copy")
-                .arg("--clear")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success())
-        }
-    }
 }
 
 #[cfg(test)]

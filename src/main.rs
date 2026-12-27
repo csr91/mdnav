@@ -1,4 +1,5 @@
 mod app;
+mod clipboard;
 mod config;
 mod docs;
 mod http;
@@ -239,7 +240,8 @@ fn run_share(
         ttl_seconds,
     )?;
 
-    let copied = app::copy_to_clipboard(&url).unwrap_or(false);
+    let copied = clipboard::set(&url, false);
+    clipboard::release();
     if open {
         app::open_url_in_browser(&url)?;
     }
@@ -328,6 +330,7 @@ fn run(
     // Nothing can clear the clipboard once mdnav is gone, so a password
     // still waiting there is removed on the way out.
     app.kp.shutdown();
+    clipboard::release();
     Ok(app)
 }
 
