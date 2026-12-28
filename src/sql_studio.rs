@@ -11,7 +11,7 @@
 //! name — the same convention `http.rs` uses for HTTP environments.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -21,8 +21,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     http,
-    sql::{self, ColumnInfo, Engine, InFlight, QueryResult, SchemaInFlight},
+    sql::{self, ColumnInfo, Engine, InFlight, QueryResult, SchemaInFlight, TableInfo},
+    sql_editor::QueryEditor,
     sql_form::SqlConnForm,
+    sql_grid::ResultGrid,
     studio::validate_entry_name,
 };
 
@@ -68,6 +70,8 @@ pub struct SqlQueryEntry {
 /// would just go stale sitting on disk.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SqlSchemaTable {
+    /// Empty when the engine has no schemas (sqlite, mysql).
+    pub schema: String,
     pub name: String,
     pub columns: Vec<ColumnInfo>,
     pub expanded: bool,
@@ -84,8 +88,29 @@ pub struct SqlConnection {
     /// Whether the "Tablas" branch is expanded. Loading is lazy and keyed
     /// off this: expanding it the first time triggers `spawn_schema`.
     pub tables_expanded: bool,
+    /// Ordered by schema, so each schema is one contiguous run.
     pub tables: Option<Vec<SqlSchemaTable>>,
+    pub expanded_schemas: BTreeSet<String>,
     pub tables_error: Option<String>,
+}
+
+impl SqlConnection {
+    /// The name of the tables branch: postgres lists schemas right under it.
+    pub fn tables_title(&self) -> &'static str {
+        match self.engine {
+            Engine::Postgres => "Schemas",
+            Engine::Sqlite | Engine::Mysql => "Tablas",
+        }
+    }
+
+    /// How many rows hang directly from the tables branch, once loaded.
+    pub fn tables_count(&self) -> Option<usize> {
+        let tables = self.tables.as_ref()?;
+        Some(match self.engine {
+            Engine::Postgres => tables.chunk_by(|a, b| a.schema == b.schema).count(),
+            Engine::Sqlite | Engine::Mysql => tables.len(),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -95,6 +120,8 @@ pub enum SqlRow {
     Query(usize, usize),
     /// The "Tablas" branch header under a connection.
     TablesGroup(usize),
+    /// A schema under "Tablas", identified by the index of its first table.
+    Schema(usize, usize),
     Table(usize, usize),
     Column(usize, usize, usize),
 }
@@ -153,7 +180,9 @@ pub struct SqlStudio {
     /// The query text as last loaded, saved or run. Compared against
     /// `query_input` to decide whether leaving would lose work.
     pub loaded_query_snapshot: String,
-    pub query_input: String,
+    pub query_input: QueryEditor,
+    /// While the query has the focus it takes the results' space too (F4).
+    pub query_expanded: bool,
     pub in_flight: Option<InFlight>,
     pub result: Option<QueryResult>,
     /// The engine, query text and connection value the current/last page
@@ -162,8 +191,9 @@ pub struct SqlStudio {
     pub last_run_engine: Engine,
     pub last_run_query: String,
     pub last_run_db_path: String,
-    pub row_offset: usize,
-    pub col_offset: usize,
+    pub grid: ResultGrid,
+    /// While the result has the focus it takes the whole screen (Shift+0).
+    pub result_expanded: bool,
     pub prompt: Option<SqlPrompt>,
     /// The connection form (new connection, new environment or edit), when
     /// open. Takes every key until it is saved or cancelled.
@@ -186,14 +216,15 @@ impl Default for SqlStudio {
             active_connection: None,
             loaded_query: None,
             loaded_query_snapshot: String::new(),
-            query_input: String::new(),
+            query_input: QueryEditor::default(),
+            query_expanded: false,
             in_flight: None,
             result: None,
             last_run_engine: Engine::default(),
             last_run_query: String::new(),
             last_run_db_path: String::new(),
-            row_offset: 0,
-            col_offset: 0,
+            grid: ResultGrid::default(),
+            result_expanded: false,
             prompt: None,
             form: None,
             exit_prompt: false,
@@ -217,7 +248,24 @@ impl SqlStudio {
     /// True when the query editor holds text that neither matches the
     /// loaded/saved file nor has just been run — leaving now would lose it.
     pub fn is_query_dirty(&self) -> bool {
-        !self.query_input.trim().is_empty() && self.query_input != self.loaded_query_snapshot
+        let text = self.query_input.text();
+        !text.trim().is_empty() && text != self.loaded_query_snapshot
+    }
+
+    /// The connection the query field runs against.
+    pub fn active_index(&self) -> Option<usize> {
+        let active = self.active_connection.as_ref()?;
+        self.connections.iter().position(|c| &c.path == active)
+    }
+
+    /// Refreshes what the query field suggests from the tables loaded for
+    /// the active connection.
+    pub fn suggest(&mut self, forced: bool) {
+        let connection = self.active_index().map(|index| &self.connections[index]);
+        match connection.and_then(|c| Some((c.engine, c.tables.as_ref()?))) {
+            Some((engine, tables)) => self.query_input.suggest(engine, tables, forced),
+            None => self.query_input.close_suggestions(),
+        }
     }
 
     pub fn cycle_focus(&mut self) {
@@ -248,6 +296,14 @@ impl SqlStudio {
                 if connection.tables_expanded {
                     if let Some(tables) = &connection.tables {
                         for (ti, table) in tables.iter().enumerate() {
+                            if !table.schema.is_empty() {
+                                if ti == 0 || tables[ti - 1].schema != table.schema {
+                                    rows.push(SqlRow::Schema(ci, ti));
+                                }
+                                if !connection.expanded_schemas.contains(&table.schema) {
+                                    continue;
+                                }
+                            }
                             rows.push(SqlRow::Table(ci, ti));
                             if table.expanded {
                                 for coli in 0..table.columns.len() {
@@ -278,6 +334,7 @@ impl SqlStudio {
             | SqlRow::Environment(ci, _)
             | SqlRow::Query(ci, _)
             | SqlRow::TablesGroup(ci)
+            | SqlRow::Schema(ci, _)
             | SqlRow::Table(ci, _)
             | SqlRow::Column(ci, _, _) => Some(self.connections[ci].path.clone()),
         }
@@ -296,6 +353,48 @@ impl SqlStudio {
         let len = self.visible_rows().len();
         if self.cursor >= len {
             self.cursor = len.saturating_sub(1);
+        }
+    }
+
+    /// Stores a freshly loaded table list. A lone schema starts expanded:
+    /// there is nothing to choose from.
+    pub fn set_tables(&mut self, index: usize, tables: Vec<TableInfo>) {
+        let Some(connection) = self.connections.get_mut(index) else {
+            return;
+        };
+        let schemas: BTreeSet<String> = tables.iter().map(|t| t.schema.clone()).collect();
+        if schemas.len() == 1 {
+            connection.expanded_schemas = schemas;
+        }
+        connection.tables = Some(
+            tables
+                .into_iter()
+                .map(|table| SqlSchemaTable {
+                    schema: table.schema,
+                    name: table.name,
+                    columns: table.columns,
+                    expanded: false,
+                })
+                .collect(),
+        );
+        connection.tables_error = None;
+    }
+
+    /// Expands/collapses the schema whose first table is `table`.
+    pub fn toggle_schema(&mut self, index: usize, table: usize) {
+        let Some(connection) = self.connections.get_mut(index) else {
+            return;
+        };
+        let Some(schema) = connection
+            .tables
+            .as_ref()
+            .and_then(|tables| tables.get(table))
+            .map(|table| table.schema.clone())
+        else {
+            return;
+        };
+        if !connection.expanded_schemas.remove(&schema) {
+            connection.expanded_schemas.insert(schema);
         }
     }
 
@@ -355,26 +454,6 @@ impl SqlStudio {
     fn row_index(&self, target: SqlRow) -> Option<usize> {
         self.visible_rows().iter().position(|row| *row == target)
     }
-
-    pub fn scroll_rows(&mut self, delta: i32) {
-        let Some(result) = self.result.as_ref() else {
-            return;
-        };
-        let max = result.rows.len().saturating_sub(1);
-        self.row_offset = clamp_scroll(self.row_offset, delta, max);
-    }
-
-    pub fn scroll_columns(&mut self, delta: i32) {
-        let Some(result) = self.result.as_ref() else {
-            return;
-        };
-        let max = result.columns.len().saturating_sub(1);
-        self.col_offset = clamp_scroll(self.col_offset, delta, max);
-    }
-}
-
-fn clamp_scroll(current: usize, delta: i32, max: usize) -> usize {
-    (current as i32 + delta).clamp(0, max as i32) as usize
 }
 
 // ── Persistence: the library lives independent of the working directory ────
@@ -440,6 +519,7 @@ pub fn refresh(dir: &Path, previous: &[SqlConnection]) -> Vec<SqlConnection> {
             connection.expanded = prior.expanded;
             connection.tables_expanded = prior.tables_expanded;
             connection.tables = prior.tables.clone();
+            connection.expanded_schemas = prior.expanded_schemas.clone();
             connection.tables_error = prior.tables_error.clone();
         }
     }
@@ -475,6 +555,7 @@ fn load_connection(dir: &Path) -> Option<SqlConnection> {
         queries: list_queries(dir),
         expanded: false,
         tables_expanded: false,
+        expanded_schemas: BTreeSet::new(),
         tables: None,
         tables_error: None,
     })
@@ -931,6 +1012,83 @@ mod tests {
             .find(|entry| entry.name == name)
             .unwrap()
             .value
+    }
+
+    fn table(schema: &str, name: &str) -> TableInfo {
+        TableInfo {
+            schema: schema.to_string(),
+            name: name.to_string(),
+            columns: Vec::new(),
+        }
+    }
+
+    /// The rows under "Tablas" of a studio holding one connection.
+    fn table_rows(studio: &SqlStudio) -> Vec<SqlRow> {
+        studio
+            .visible_rows()
+            .into_iter()
+            .filter(|row| matches!(row, SqlRow::Schema(..) | SqlRow::Table(..)))
+            .collect()
+    }
+
+    #[test]
+    fn tables_are_grouped_by_schema_and_each_schema_toggles_on_its_own() {
+        let dir = temp_dir("schema-tree");
+        let mut studio = SqlStudio {
+            connections: ensure_library(&dir).unwrap(),
+            ..SqlStudio::default()
+        };
+        studio.connections[0].tables_expanded = true;
+        studio.set_tables(
+            0,
+            vec![table("a", "t1"), table("a", "t2"), table("b", "t1")],
+        );
+        assert_eq!(
+            table_rows(&studio),
+            [SqlRow::Schema(0, 0), SqlRow::Schema(0, 2)]
+        );
+
+        studio.toggle_schema(0, 2);
+        assert_eq!(
+            table_rows(&studio),
+            [
+                SqlRow::Schema(0, 0),
+                SqlRow::Schema(0, 2),
+                SqlRow::Table(0, 2)
+            ]
+        );
+
+        let refreshed = refresh(&dir, &studio.connections);
+        assert!(refreshed[0].expanded_schemas.contains("b"));
+
+        studio.toggle_schema(0, 2);
+        assert_eq!(table_rows(&studio).len(), 2);
+
+        assert_eq!(studio.connections[0].tables_title(), "Tablas");
+        assert_eq!(studio.connections[0].tables_count(), Some(3));
+        studio.connections[0].engine = Engine::Postgres;
+        assert_eq!(studio.connections[0].tables_title(), "Schemas");
+        assert_eq!(studio.connections[0].tables_count(), Some(2));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_lone_schema_starts_expanded_and_no_schema_adds_no_level() {
+        let dir = temp_dir("lone-schema");
+        let mut studio = SqlStudio {
+            connections: ensure_library(&dir).unwrap(),
+            ..SqlStudio::default()
+        };
+        studio.connections[0].tables_expanded = true;
+        studio.set_tables(0, vec![table("public", "t1")]);
+        assert_eq!(
+            table_rows(&studio),
+            [SqlRow::Schema(0, 0), SqlRow::Table(0, 0)]
+        );
+
+        studio.set_tables(0, vec![table("", "t1")]);
+        assert_eq!(table_rows(&studio), [SqlRow::Table(0, 0)]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

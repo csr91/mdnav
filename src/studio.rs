@@ -2480,7 +2480,7 @@ fn auth_to_value(auth: &AuthForm) -> Value {
     }
 }
 
-fn atomic_write(path: &Path, content: &str) -> Result<()> {
+pub(crate) fn atomic_write(path: &Path, content: &str) -> Result<()> {
     let tmp = path.with_extension("yml.saving");
     fs::write(&tmp, content).with_context(|| format!("No se pudo escribir {}", tmp.display()))?;
     fs::rename(&tmp, path).with_context(|| format!("No se pudo guardar {}", path.display()))?;

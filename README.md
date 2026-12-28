@@ -84,7 +84,7 @@ Opciones: `--title <texto>`, `--ttl <segundos>` (por defecto 3600), `--open` (ab
 | `Shift+T` | tabla de contenidos |
 | `Shift+M` | acciones Mermaid |
 
-El preview muestra la ruta del archivo actual en el titulo y metadata breve en la barra inferior.
+El preview muestra la ruta del archivo actual en el titulo y metadata breve en la barra inferior. Un archivo que no es texto (PDF, planilla, imagen...) no se vuelca en pantalla: `Enter` una vez muestra qué es y otra vez lo abre con el programa del sistema.
 
 ### Selección y copia
 
@@ -222,11 +222,21 @@ Para ejecutar hace falta una conexión activa y un entorno. `Enter` sobre una co
 
 | Tecla | Acción |
 |-------|--------|
-| `j` / `k` o `↑` / `↓` | moverse en el árbol; en el resultado, filas |
-| `h` / `l` o `←` / `→` | en el resultado, columnas |
+| `j` / `k` o `↑` / `↓` | moverse en el árbol; en el resultado, de fila |
+| `h` / `l` o `←` / `→` | en el resultado, de columna; `Inicio` / `Fin` van a la primera y la última, `g` / `G` a la primera y la última fila |
+| `Ctrl+C` | en la query, copiarla completa |
+| `Ctrl+Z` | en la query, deshacer |
+| `v` / `V`, `Shift+flechas` | en el resultado, seleccionar celdas / filas enteras; `Ctrl+A` toda la página, `Esc` suelta |
+| `y` / `Y` | en el resultado, copiar la celda o la selección / lo mismo con los títulos |
+| `Shift+0` | con el foco en el resultado, pantalla completa o volver |
 | `Tab` / `Shift+Tab` | árbol → query → resultado (`Shift+Tab` al revés) |
-| `Enter` | en el árbol, activar conexión, elegir entorno, abrir query o desplegar `Tablas` y una tabla; en la query, ejecutar |
-| letra | en la query, escribe; `Backspace` borra |
+| `Enter` | en el árbol, activar conexión, elegir entorno, abrir query o desplegar `Tablas` y una tabla; en la query, bajar de línea |
+| `F5` | en la query o el resultado, ejecutar |
+| `F4` | en la query, agrandar el editor a todo el alto o volver |
+| letra | en la query, escribe; `Backspace` y `Supr` borran |
+| `←` / `→` / `↑` / `↓`, `Inicio` / `Fin` | en la query, mover el cursor; `Ctrl+←` / `Ctrl+→` salta de a una palabra |
+| `Tab` con sugerencias | en la query, completar con la elegida (`↑` / `↓` eligen, `Esc` cierra la lista) |
+| `Ctrl+Espacio` | en la query, pedir sugerencias sin escribir nada |
 | `c` | conexión nueva (formulario) |
 | `e` | editar la conexión o el entorno del cursor (formulario) |
 | `Shift+E` | entorno nuevo en la conexión del cursor (formulario) |
@@ -241,11 +251,17 @@ Cada conexión puede tener varios entornos (dev, staging, prod...), cada uno con
 
 **TLS (PostgreSQL y MySQL):** para el caso común no hay que configurar nada. PostgreSQL respeta el `sslmode` del connection string: por defecto (`prefer`) usa TLS si el servidor lo soporta y si no sigue en texto plano, y el certificado se valida contra los certificados raíz del sistema. MySQL hace lo mismo a mano: intenta con TLS y, si el servidor responde que no lo soporta, reintenta sin cifrar. Para un servidor con certificado autofirmado o de una CA interna, poné **Certificado** en `no validar` en el formulario, que agrega `sslinsecure=true` (o `sslinsecure=1`) a los parámetros de la URL, por ejemplo `postgres://usuario:clave@host:5432/base?sslmode=require&sslinsecure=true`: la conexión sigue cifrada, pero no se valida quién firmó el certificado. mdnav saca ese parámetro antes de pasarle la URL al driver.
 
-**Tablas:** `Enter` sobre la rama `Tablas` de una conexión lista sus tablas usando el entorno activo de esa conexión (o el único que tenga), y `Enter` sobre una tabla muestra sus columnas con el tipo, 🔑 si es primary key y `NOT NULL` si no acepta nulos. Mientras carga se ve `Tablas (cargando...)`, después la cantidad de tablas; si falla se ve el error y otro `Enter` reintenta. En SQLite salen las tablas de `sqlite_master` (sin las internas `sqlite_*`), en PostgreSQL las del schema `public` y en MySQL las de la base del connection string. La lista se carga una vez y queda en memoria hasta que salís del estudio: después `Enter` solo la pliega o la despliega, aunque cambies de entorno. Se carga un esquema por vez.
+**Tablas:** `Enter` sobre la rama `Tablas` de una conexión (`Schemas` en PostgreSQL) lista sus tablas usando el entorno activo de esa conexión (o el único que tenga), y `Enter` sobre una tabla muestra sus columnas con el tipo, 🔑 si es primary key y `NOT NULL` si no acepta nulos. Mientras carga se ve `Tablas (cargando...)`, después la cantidad de tablas (o de schemas); si falla se ve el error y otro `Enter` reintenta. En SQLite salen las tablas de `sqlite_master` (sin las internas `sqlite_*`), en PostgreSQL las tablas y vistas de todos los schemas que el usuario puede leer, agrupadas por schema (`Enter` sobre un schema lo despliega), y en MySQL las de la base del connection string. La lista se carga una vez y queda en memoria hasta que salís del estudio: después `Enter` solo la pliega o la despliega, aunque cambies de entorno. Se carga un esquema por vez.
 
-Ejecutar con `Enter` escribe la query en su `.sql` si vino del árbol, y la escritura es atómica. No hay otro guardado. Si salís con texto que no guardaste ni ejecutaste, pregunta `g` guardar, `d` descartar o `Esc` seguir editando; si ese texto no tiene archivo, `g` pide un nombre y lo guarda como query nueva.
+Ejecutar con `F5` escribe la query en su `.sql` si vino del árbol, y la escritura es atómica. No hay otro guardado. Si salís con texto que no guardaste ni ejecutaste, pregunta `g` guardar, `d` descartar o `Esc` seguir editando; si ese texto no tiene archivo, `g` pide un nombre y lo guarda como query nueva.
 
 Cada ejecución corre una sola sentencia y abre su propia conexión. Un `SELECT` trae el resultado de a 200 filas: `PgDn` vuelve a correr la última query ejecutada (no la que estés escribiendo) desde la fila siguiente y `PgUp` vuelve a la página anterior. La barra inferior muestra `Filas X-Y` y avisa si hay más. Un `INSERT`, `UPDATE`, `DELETE` o DDL muestra las filas afectadas. Las celdas se truncan al ancho de la columna y `NULL` se ve como `NULL`. En SQLite un blob se ve como `<blob N bytes>`; en PostgreSQL un tipo que mdnav no sabe mostrar (arrays, intervalos, `bytea`...) se ve como `<tipo no soportado>`, por ejemplo `<bytea no soportado>`; en MySQL todo valor se muestra como texto.
+
+**Varias líneas:** `Enter` baja de línea y nunca ejecuta, y pegar un texto respeta sus saltos. Los números marcan las líneas de la query: una fila sin número es la continuación de una línea que no entró a lo ancho. El panel crece con la query hasta la mitad del alto.
+
+**Copiar resultados:** una celda sola se copia tal cual y varias van separadas por tabs, listas para pegar en una planilla. Se copia el valor completo aunque en pantalla salga cortado (`…`), y solo entran las filas de la página cargada.
+
+**Sugerencias:** mientras escribís la query aparecen los schemas y tablas que coinciden, y las columnas de las tablas que ya están en la query (también por alias: `j.`). Salen de la misma lista que el árbol, que se carga sola la primera vez que escribís.
 
 Las consultas salen en un thread aparte: la UI no se congela. Mientras una corre, `x` en el resultado la cancela según el motor: SQLite la interrumpe directamente, PostgreSQL manda el pedido de cancelación del protocolo por una conexión aparte y MySQL abre otra conexión y ejecuta `KILL QUERY` sobre la de la consulta, así que el usuario necesita permiso para hacerlo. Si la conexión todavía no terminó de abrirse, `x` no hace nada. `Esc` sale del estudio abandonándola.
 
@@ -288,6 +304,21 @@ La base se abre en **solo lectura**: el estudio no crea, edita ni guarda nada.
 En Wayland todas las copias de mdnav (también `:copypath`) usan `wl-copy` (paquete `wl-clipboard`), así el texto sigue disponible al salir; las claves además se marcan como sensibles para los gestores de portapapeles.
 
 **Fuera de alcance por ahora:** crear o editar entradas, bases que se abren con archivo de clave o YubiKey, códigos TOTP y adjuntos.
+
+## Notas
+
+`:@notes` abre una nota en blanco lista para escribir. Se guarda sola al dejar de escribir y al salir; una nota vacía no deja archivo. El título es la primera línea.
+
+| Tecla | Acción |
+|-------|--------|
+| `Ctrl+O` o `Ctrl+F` | buscar y abrir: filtra por todo el texto, sin distinguir mayúsculas ni acentos |
+| `Ctrl+N` | nota nueva |
+| `Ctrl+C` | copiar la nota completa |
+| `Ctrl+Z` | deshacer |
+| `Ctrl+X` dos veces | en la lista, mandar la nota a la papelera |
+| `Esc` | en la lista, volver a la nota; en la nota, guardar y salir |
+
+Son archivos `.md` en `~/.config/mdnav/notes` (`%APPDATA%\mdnav\notes` en Windows); `notes_dir` en `config.toml` la cambia. Si otro programa modificó la nota abierta, mdnav guarda la suya en un archivo aparte.
 
 ## Settings
 

@@ -151,6 +151,8 @@ pub struct ColumnInfo {
 /// A table and its columns, as listed by `spawn_schema`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TableInfo {
+    /// Only postgres groups its tables by schema; empty for the others.
+    pub schema: String,
     pub name: String,
     pub columns: Vec<ColumnInfo>,
 }
@@ -520,37 +522,43 @@ fn sqlite_schema(conn: &Connection) -> Result<Vec<TableInfo>, String> {
             })
             .and_then(Iterator::collect::<Result<Vec<_>, _>>)
             .map_err(|err| err.to_string())?;
-        tables.push(TableInfo { name, columns });
+        tables.push(TableInfo {
+            schema: String::new(),
+            name,
+            columns,
+        });
     }
     Ok(tables)
 }
 
+/// Every table and view of every schema the user can read. Goes to
+/// `pg_catalog` instead of `information_schema`, whose constraint views get
+/// slow on a server with many schemas.
 fn postgres_schema(client: &mut postgres::Client) -> Result<Vec<TableInfo>, String> {
     let sql = "
-        SELECT c.table_name, c.column_name, c.data_type, c.is_nullable,
-               COALESCE(pk.is_pk, false) AS is_primary_key
-        FROM information_schema.columns c
-        LEFT JOIN (
-            SELECT tc.table_name, kcu.column_name, true AS is_pk
-            FROM information_schema.table_constraints tc
-            JOIN information_schema.key_column_usage kcu
-              ON tc.constraint_name = kcu.constraint_name
-             AND tc.table_schema = kcu.table_schema
-            WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = 'public'
-        ) pk ON pk.table_name = c.table_name AND pk.column_name = c.column_name
-        WHERE c.table_schema = 'public'
-        ORDER BY c.table_name, c.ordinal_position";
+        SELECT n.nspname::text, c.relname::text, a.attname::text,
+               format_type(a.atttypid, a.atttypmod), NOT a.attnotnull,
+               COALESCE(a.attnum = ANY (pk.conkey), false)
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_catalog.pg_attribute a
+          ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+        LEFT JOIN pg_catalog.pg_constraint pk
+          ON pk.conrelid = c.oid AND pk.contype = 'p'
+        WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+          AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+          AND has_schema_privilege(n.oid, 'USAGE')
+          AND has_any_column_privilege(c.oid, 'SELECT')
+        ORDER BY n.nspname, c.relname, a.attnum";
     let rows = client.query(sql, &[]).map_err(|err| err.to_string())?;
     Ok(group_columns_into_tables(rows.into_iter().map(|row| {
-        let table_name: String = row.get(0);
-        let is_nullable: String = row.get(3);
         let column = ColumnInfo {
-            name: row.get(1),
-            data_type: row.get(2),
-            nullable: is_nullable == "YES",
-            primary_key: row.get(4),
+            name: row.get(2),
+            data_type: row.get(3),
+            nullable: row.get(4),
+            primary_key: row.get(5),
         };
-        (table_name, column)
+        (row.get(0), row.get(1), column)
     })))
 }
 
@@ -565,6 +573,7 @@ fn mysql_schema(conn: &mut mysql::Conn) -> Result<Vec<TableInfo>, String> {
     Ok(group_columns_into_tables(rows.into_iter().map(
         |(table, column, data_type, is_nullable, key)| {
             (
+                String::new(),
                 table,
                 ColumnInfo {
                     name: column,
@@ -577,14 +586,20 @@ fn mysql_schema(conn: &mut mysql::Conn) -> Result<Vec<TableInfo>, String> {
     )))
 }
 
-/// Groups a column stream already ordered by table name into `TableInfo`s,
-/// shared by the postgres and mysql introspection queries.
-fn group_columns_into_tables(rows: impl Iterator<Item = (String, ColumnInfo)>) -> Vec<TableInfo> {
+/// Groups a `(schema, table, column)` stream already ordered by schema and
+/// table into `TableInfo`s, shared by the postgres and mysql introspection
+/// queries.
+fn group_columns_into_tables(
+    rows: impl Iterator<Item = (String, String, ColumnInfo)>,
+) -> Vec<TableInfo> {
     let mut tables: Vec<TableInfo> = Vec::new();
-    for (table_name, column) in rows {
+    for (schema, table_name, column) in rows {
         match tables.last_mut() {
-            Some(last) if last.name == table_name => last.columns.push(column),
+            Some(last) if last.schema == schema && last.name == table_name => {
+                last.columns.push(column);
+            }
             _ => tables.push(TableInfo {
+                schema,
                 name: table_name,
                 columns: vec![column],
             }),
@@ -1194,6 +1209,47 @@ mod tests {
         assert_eq!(Engine::from_stored(""), Engine::Sqlite);
         assert_eq!(Engine::from_stored("unknown"), Engine::Sqlite);
         assert_eq!(Engine::from_stored("mysql"), Engine::Mysql);
+    }
+
+    /// Needs a throwaway server:
+    /// `MDNAV_TEST_POSTGRES=postgres://... cargo test -- --ignored postgres`
+    #[test]
+    #[ignore]
+    fn postgres_schema_lists_every_readable_schema() {
+        let dsn = std::env::var("MDNAV_TEST_POSTGRES").unwrap();
+        let mut client = postgres::Client::connect(&dsn, postgres::NoTls).unwrap();
+        client
+            .batch_execute(
+                "DROP SCHEMA IF EXISTS mdnav_a CASCADE; DROP SCHEMA IF EXISTS mdnav_b CASCADE;
+                 DROP SCHEMA IF EXISTS mdnav_c CASCADE; DROP ROLE IF EXISTS mdnav_reader;
+                 CREATE SCHEMA mdnav_a; CREATE SCHEMA mdnav_b; CREATE SCHEMA mdnav_c;
+                 CREATE TABLE mdnav_a.t (x int, y varchar(10) NOT NULL, z int, PRIMARY KEY (z, x));
+                 ALTER TABLE mdnav_a.t DROP COLUMN y;
+                 CREATE TABLE mdnav_b.t (n text);
+                 CREATE VIEW mdnav_b.v AS SELECT n FROM mdnav_b.t;
+                 CREATE TABLE mdnav_c.hidden (n int);
+                 CREATE ROLE mdnav_reader; GRANT USAGE ON SCHEMA mdnav_a, mdnav_b TO mdnav_reader;
+                 GRANT SELECT ON ALL TABLES IN SCHEMA mdnav_a, mdnav_b TO mdnav_reader;
+                 SET ROLE mdnav_reader;",
+            )
+            .unwrap();
+
+        let tables = postgres_schema(&mut client).unwrap();
+
+        let names: Vec<_> = tables
+            .iter()
+            .filter(|t| t.schema.starts_with("mdnav_"))
+            .map(|t| (t.schema.as_str(), t.name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [("mdnav_a", "t"), ("mdnav_b", "t"), ("mdnav_b", "v")]
+        );
+        assert!(tables.iter().all(|t| !t.schema.starts_with("pg_")));
+        let t = tables.iter().find(|t| t.schema == "mdnav_a").unwrap();
+        assert_eq!(t.columns.len(), 2);
+        assert!(t.columns.iter().all(|c| c.primary_key && !c.nullable));
+        assert_eq!(t.columns[0].data_type, "integer");
     }
 
     #[test]
