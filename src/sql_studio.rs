@@ -11,7 +11,7 @@
 //! name — the same convention `http.rs` uses for HTTP environments.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -21,7 +21,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     http,
-    sql::{self, ColumnInfo, Engine, InFlight, QueryResult, SchemaInFlight},
+    sql::{self, ColumnInfo, Engine, InFlight, QueryResult, SchemaInFlight, TableInfo},
+    sql_editor::QueryEditor,
+    sql_form::SqlConnForm,
+    sql_grid::ResultGrid,
     studio::validate_entry_name,
 };
 
@@ -34,6 +37,8 @@ struct EnvironmentFile {
     name: String,
     #[serde(default)]
     secret: bool,
+    #[serde(default)]
+    read_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     value: Option<String>,
 }
@@ -53,6 +58,8 @@ struct ConnectionFile {
 pub struct SqlEnvironmentEntry {
     pub name: String,
     pub secret: bool,
+    /// Queries run here cannot change anything: the engine rejects them.
+    pub read_only: bool,
     pub value: String,
 }
 
@@ -67,6 +74,8 @@ pub struct SqlQueryEntry {
 /// would just go stale sitting on disk.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SqlSchemaTable {
+    /// Empty when the engine has no schemas (sqlite, mysql).
+    pub schema: String,
     pub name: String,
     pub columns: Vec<ColumnInfo>,
     pub expanded: bool,
@@ -83,8 +92,29 @@ pub struct SqlConnection {
     /// Whether the "Tablas" branch is expanded. Loading is lazy and keyed
     /// off this: expanding it the first time triggers `spawn_schema`.
     pub tables_expanded: bool,
+    /// Ordered by schema, so each schema is one contiguous run.
     pub tables: Option<Vec<SqlSchemaTable>>,
+    pub expanded_schemas: BTreeSet<String>,
     pub tables_error: Option<String>,
+}
+
+impl SqlConnection {
+    /// The name of the tables branch: postgres lists schemas right under it.
+    pub fn tables_title(&self) -> &'static str {
+        match self.engine {
+            Engine::Postgres => "Schemas",
+            Engine::Sqlite | Engine::Mysql => "Tablas",
+        }
+    }
+
+    /// How many rows hang directly from the tables branch, once loaded.
+    pub fn tables_count(&self) -> Option<usize> {
+        let tables = self.tables.as_ref()?;
+        Some(match self.engine {
+            Engine::Postgres => tables.chunk_by(|a, b| a.schema == b.schema).count(),
+            Engine::Sqlite | Engine::Mysql => tables.len(),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -94,6 +124,8 @@ pub enum SqlRow {
     Query(usize, usize),
     /// The "Tablas" branch header under a connection.
     TablesGroup(usize),
+    /// A schema under "Tablas", identified by the index of its first table.
+    Schema(usize, usize),
     Table(usize, usize),
     Column(usize, usize, usize),
 }
@@ -107,14 +139,6 @@ pub enum SqlFocus {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SqlPromptKind {
-    NewConnectionName,
-    NewConnectionEngine {
-        name: String,
-    },
-    NewConnectionValue {
-        name: String,
-        engine: Engine,
-    },
     RenameConnection {
         path: PathBuf,
     },
@@ -123,18 +147,6 @@ pub enum SqlPromptKind {
     },
     NewQueryName {
         connection_dir: PathBuf,
-    },
-    NewEnvironmentName {
-        connection_dir: PathBuf,
-    },
-    NewEnvironmentValue {
-        connection_dir: PathBuf,
-        name: String,
-    },
-    NewEnvironmentSecret {
-        connection_dir: PathBuf,
-        name: String,
-        value: String,
     },
     RenameEnvironment {
         connection_dir: PathBuf,
@@ -172,7 +184,9 @@ pub struct SqlStudio {
     /// The query text as last loaded, saved or run. Compared against
     /// `query_input` to decide whether leaving would lose work.
     pub loaded_query_snapshot: String,
-    pub query_input: String,
+    pub query_input: QueryEditor,
+    /// While the query has the focus it takes the results' space too (F4).
+    pub query_expanded: bool,
     pub in_flight: Option<InFlight>,
     pub result: Option<QueryResult>,
     /// The engine, query text and connection value the current/last page
@@ -181,9 +195,14 @@ pub struct SqlStudio {
     pub last_run_engine: Engine,
     pub last_run_query: String,
     pub last_run_db_path: String,
-    pub row_offset: usize,
-    pub col_offset: usize,
+    pub last_run_read_only: bool,
+    pub grid: ResultGrid,
+    /// While the result has the focus it takes the whole screen (Shift+0).
+    pub result_expanded: bool,
     pub prompt: Option<SqlPrompt>,
+    /// The connection form (new connection, new environment or edit), when
+    /// open. Takes every key until it is saved or cancelled.
+    pub form: Option<SqlConnForm>,
     /// Showing the g/d/Esc save-or-discard prompt because the query editor
     /// has unsaved text and the user tried to leave.
     pub exit_prompt: bool,
@@ -202,15 +221,18 @@ impl Default for SqlStudio {
             active_connection: None,
             loaded_query: None,
             loaded_query_snapshot: String::new(),
-            query_input: String::new(),
+            query_input: QueryEditor::default(),
+            query_expanded: false,
             in_flight: None,
             result: None,
             last_run_engine: Engine::default(),
             last_run_query: String::new(),
             last_run_db_path: String::new(),
-            row_offset: 0,
-            col_offset: 0,
+            last_run_read_only: false,
+            grid: ResultGrid::default(),
+            result_expanded: false,
             prompt: None,
+            form: None,
             exit_prompt: false,
             schema_in_flight: None,
         }
@@ -225,13 +247,31 @@ impl SqlStudio {
         self.in_flight = None;
         self.schema_in_flight = None;
         self.prompt = None;
+        self.form = None;
         self.exit_prompt = false;
     }
 
     /// True when the query editor holds text that neither matches the
     /// loaded/saved file nor has just been run — leaving now would lose it.
     pub fn is_query_dirty(&self) -> bool {
-        !self.query_input.trim().is_empty() && self.query_input != self.loaded_query_snapshot
+        let text = self.query_input.text();
+        !text.trim().is_empty() && text != self.loaded_query_snapshot
+    }
+
+    /// The connection the query field runs against.
+    pub fn active_index(&self) -> Option<usize> {
+        let active = self.active_connection.as_ref()?;
+        self.connections.iter().position(|c| &c.path == active)
+    }
+
+    /// Refreshes what the query field suggests from the tables loaded for
+    /// the active connection.
+    pub fn suggest(&mut self, forced: bool) {
+        let connection = self.active_index().map(|index| &self.connections[index]);
+        match connection.and_then(|c| Some((c.engine, c.tables.as_ref()?))) {
+            Some((engine, tables)) => self.query_input.suggest(engine, tables, forced),
+            None => self.query_input.close_suggestions(),
+        }
     }
 
     pub fn cycle_focus(&mut self) {
@@ -262,6 +302,14 @@ impl SqlStudio {
                 if connection.tables_expanded {
                     if let Some(tables) = &connection.tables {
                         for (ti, table) in tables.iter().enumerate() {
+                            if !table.schema.is_empty() {
+                                if ti == 0 || tables[ti - 1].schema != table.schema {
+                                    rows.push(SqlRow::Schema(ci, ti));
+                                }
+                                if !connection.expanded_schemas.contains(&table.schema) {
+                                    continue;
+                                }
+                            }
                             rows.push(SqlRow::Table(ci, ti));
                             if table.expanded {
                                 for coli in 0..table.columns.len() {
@@ -292,6 +340,7 @@ impl SqlStudio {
             | SqlRow::Environment(ci, _)
             | SqlRow::Query(ci, _)
             | SqlRow::TablesGroup(ci)
+            | SqlRow::Schema(ci, _)
             | SqlRow::Table(ci, _)
             | SqlRow::Column(ci, _, _) => Some(self.connections[ci].path.clone()),
         }
@@ -310,6 +359,48 @@ impl SqlStudio {
         let len = self.visible_rows().len();
         if self.cursor >= len {
             self.cursor = len.saturating_sub(1);
+        }
+    }
+
+    /// Stores a freshly loaded table list. A lone schema starts expanded:
+    /// there is nothing to choose from.
+    pub fn set_tables(&mut self, index: usize, tables: Vec<TableInfo>) {
+        let Some(connection) = self.connections.get_mut(index) else {
+            return;
+        };
+        let schemas: BTreeSet<String> = tables.iter().map(|t| t.schema.clone()).collect();
+        if schemas.len() == 1 {
+            connection.expanded_schemas = schemas;
+        }
+        connection.tables = Some(
+            tables
+                .into_iter()
+                .map(|table| SqlSchemaTable {
+                    schema: table.schema,
+                    name: table.name,
+                    columns: table.columns,
+                    expanded: false,
+                })
+                .collect(),
+        );
+        connection.tables_error = None;
+    }
+
+    /// Expands/collapses the schema whose first table is `table`.
+    pub fn toggle_schema(&mut self, index: usize, table: usize) {
+        let Some(connection) = self.connections.get_mut(index) else {
+            return;
+        };
+        let Some(schema) = connection
+            .tables
+            .as_ref()
+            .and_then(|tables| tables.get(table))
+            .map(|table| table.schema.clone())
+        else {
+            return;
+        };
+        if !connection.expanded_schemas.remove(&schema) {
+            connection.expanded_schemas.insert(schema);
         }
     }
 
@@ -356,29 +447,19 @@ impl SqlStudio {
         }
     }
 
+    /// Drops a connection's cached table list, so the next expand of
+    /// "Tablas" loads it again — used after its value was edited.
+    pub fn forget_schema(&mut self, path: &Path) {
+        if let Some(connection) = self.connections.iter_mut().find(|c| c.path == path) {
+            connection.tables = None;
+            connection.tables_error = None;
+            connection.tables_expanded = false;
+        }
+    }
+
     fn row_index(&self, target: SqlRow) -> Option<usize> {
         self.visible_rows().iter().position(|row| *row == target)
     }
-
-    pub fn scroll_rows(&mut self, delta: i32) {
-        let Some(result) = self.result.as_ref() else {
-            return;
-        };
-        let max = result.rows.len().saturating_sub(1);
-        self.row_offset = clamp_scroll(self.row_offset, delta, max);
-    }
-
-    pub fn scroll_columns(&mut self, delta: i32) {
-        let Some(result) = self.result.as_ref() else {
-            return;
-        };
-        let max = result.columns.len().saturating_sub(1);
-        self.col_offset = clamp_scroll(self.col_offset, delta, max);
-    }
-}
-
-fn clamp_scroll(current: usize, delta: i32, max: usize) -> usize {
-    (current as i32 + delta).clamp(0, max as i32) as usize
 }
 
 // ── Persistence: the library lives independent of the working directory ────
@@ -425,6 +506,7 @@ fn create_example_connection(dir: &Path) -> Result<()> {
         vec![EnvironmentFile {
             name: DEFAULT_ENVIRONMENT.to_string(),
             secret: false,
+            read_only: false,
             value: Some(db_path.to_string_lossy().into_owned()),
         }],
     )?;
@@ -444,6 +526,7 @@ pub fn refresh(dir: &Path, previous: &[SqlConnection]) -> Vec<SqlConnection> {
             connection.expanded = prior.expanded;
             connection.tables_expanded = prior.tables_expanded;
             connection.tables = prior.tables.clone();
+            connection.expanded_schemas = prior.expanded_schemas.clone();
             connection.tables_error = prior.tables_error.clone();
         }
     }
@@ -479,6 +562,7 @@ fn load_connection(dir: &Path) -> Option<SqlConnection> {
         queries: list_queries(dir),
         expanded: false,
         tables_expanded: false,
+        expanded_schemas: BTreeSet::new(),
         tables: None,
         tables_error: None,
     })
@@ -510,6 +594,7 @@ fn resolve_environments(dir: &Path, file: &ConnectionFile) -> Vec<SqlEnvironment
                 SqlEnvironmentEntry {
                     name: entry.name.clone(),
                     secret: entry.secret,
+                    read_only: entry.read_only,
                     value,
                 }
             })
@@ -519,10 +604,23 @@ fn resolve_environments(dir: &Path, file: &ConnectionFile) -> Vec<SqlEnvironment
         Some(path) => vec![SqlEnvironmentEntry {
             name: DEFAULT_ENVIRONMENT.to_string(),
             secret: false,
+            read_only: false,
             value: path.clone(),
         }],
         None => Vec::new(),
     }
+}
+
+/// Writes a secret to the connection's `.env` and keeps that file readable
+/// only by its owner: it holds connection strings with their passwords.
+fn upsert_secret(dir: &Path, key: &str, value: &str) -> Result<()> {
+    http::upsert_dotenv(dir, key, value)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir.join(".env"), fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 /// The `.env` key a secret environment's value is stored under.
@@ -582,6 +680,7 @@ fn migrate_legacy_path(file: &mut ConnectionFile) {
             file.environments.push(EnvironmentFile {
                 name: DEFAULT_ENVIRONMENT.to_string(),
                 secret: false,
+                read_only: false,
                 value: Some(path),
             });
         }
@@ -590,7 +689,16 @@ fn migrate_legacy_path(file: &mut ConnectionFile) {
     }
 }
 
-pub fn create_connection(root: &Path, name: &str, engine: Engine, value: &str) -> Result<PathBuf> {
+/// Creates the connection folder with a single `default` environment. A
+/// secret value goes to the folder's `.env`, never to `connection.toml`.
+pub fn create_connection(
+    root: &Path,
+    name: &str,
+    engine: Engine,
+    value: &str,
+    secret: bool,
+    read_only: bool,
+) -> Result<PathBuf> {
     validate_entry_name(name)?;
     let value = value.trim();
     if value.is_empty() {
@@ -601,13 +709,17 @@ pub fn create_connection(root: &Path, name: &str, engine: Engine, value: &str) -
         bail!("Ya existe {}", folder.display());
     }
     fs::create_dir_all(&folder)?;
+    if secret {
+        upsert_secret(&folder, &secret_key(DEFAULT_ENVIRONMENT), value)?;
+    }
     write_connection_file(
         &folder,
         engine.as_str(),
         vec![EnvironmentFile {
             name: DEFAULT_ENVIRONMENT.to_string(),
-            secret: false,
-            value: Some(value.to_string()),
+            secret,
+            read_only,
+            value: (!secret).then(|| value.to_string()),
         }],
     )?;
     Ok(http::canonical_path(&folder))
@@ -673,6 +785,7 @@ pub fn create_environment(
     name: &str,
     value: &str,
     secret: bool,
+    read_only: bool,
 ) -> Result<()> {
     validate_entry_name(name)?;
     let value = value.trim();
@@ -686,19 +799,58 @@ pub fn create_environment(
         bail!("Ya existe un entorno \"{name}\"");
     }
     if secret {
-        http::upsert_dotenv(connection_dir, &secret_key(name), value)?;
+        upsert_secret(connection_dir, &secret_key(name), value)?;
         file.environments.push(EnvironmentFile {
             name: name.to_string(),
             secret: true,
+            read_only,
             value: None,
         });
     } else {
         file.environments.push(EnvironmentFile {
             name: name.to_string(),
             secret: false,
+            read_only,
             value: Some(value.to_string()),
         });
     }
+    save_connection_file(connection_dir, &file)
+}
+
+/// Replaces an environment's value, moving it between `connection.toml`
+/// and `.env` when `secret` changes so it never lingers in the old place.
+pub fn update_environment(
+    connection_dir: &Path,
+    name: &str,
+    value: &str,
+    secret: bool,
+    read_only: bool,
+) -> Result<()> {
+    let value = value.trim();
+    if value.is_empty() {
+        bail!("Hace falta un valor");
+    }
+    let mut file = load_connection_file(connection_dir)
+        .ok_or_else(|| anyhow!("No se pudo leer la conexion"))?;
+    migrate_legacy_path(&mut file);
+    let Some(entry) = file
+        .environments
+        .iter_mut()
+        .find(|entry| entry.name == name)
+    else {
+        bail!("El entorno \"{name}\" ya no existe");
+    };
+    if secret {
+        upsert_secret(connection_dir, &secret_key(name), value)?;
+        entry.value = None;
+    } else {
+        if entry.secret {
+            http::remove_dotenv_key(connection_dir, &secret_key(name))?;
+        }
+        entry.value = Some(value.to_string());
+    }
+    entry.secret = secret;
+    entry.read_only = read_only;
     save_connection_file(connection_dir, &file)
 }
 
@@ -724,7 +876,7 @@ pub fn rename_environment(connection_dir: &Path, old_name: &str, new_name: &str)
     if secret {
         let dotenv = http::read_dotenv(connection_dir);
         if let Some(value) = dotenv.get(&secret_key(old_name)) {
-            http::upsert_dotenv(connection_dir, &secret_key(new_name), value)?;
+            upsert_secret(connection_dir, &secret_key(new_name), value)?;
         }
         http::remove_dotenv_key(connection_dir, &secret_key(old_name))?;
     }
@@ -757,12 +909,13 @@ pub fn duplicate_environment(connection_dir: &Path, name: &str) -> Result<String
     if source.secret {
         let dotenv = http::read_dotenv(connection_dir);
         if let Some(value) = dotenv.get(&secret_key(name)) {
-            http::upsert_dotenv(connection_dir, &secret_key(&candidate), value)?;
+            upsert_secret(connection_dir, &secret_key(&candidate), value)?;
         }
     }
     file.environments.push(EnvironmentFile {
         name: candidate.clone(),
         secret: source.secret,
+        read_only: source.read_only,
         value: source.value,
     });
     save_connection_file(connection_dir, &file)?;
@@ -879,6 +1032,83 @@ mod tests {
             .value
     }
 
+    fn table(schema: &str, name: &str) -> TableInfo {
+        TableInfo {
+            schema: schema.to_string(),
+            name: name.to_string(),
+            columns: Vec::new(),
+        }
+    }
+
+    /// The rows under "Tablas" of a studio holding one connection.
+    fn table_rows(studio: &SqlStudio) -> Vec<SqlRow> {
+        studio
+            .visible_rows()
+            .into_iter()
+            .filter(|row| matches!(row, SqlRow::Schema(..) | SqlRow::Table(..)))
+            .collect()
+    }
+
+    #[test]
+    fn tables_are_grouped_by_schema_and_each_schema_toggles_on_its_own() {
+        let dir = temp_dir("schema-tree");
+        let mut studio = SqlStudio {
+            connections: ensure_library(&dir).unwrap(),
+            ..SqlStudio::default()
+        };
+        studio.connections[0].tables_expanded = true;
+        studio.set_tables(
+            0,
+            vec![table("a", "t1"), table("a", "t2"), table("b", "t1")],
+        );
+        assert_eq!(
+            table_rows(&studio),
+            [SqlRow::Schema(0, 0), SqlRow::Schema(0, 2)]
+        );
+
+        studio.toggle_schema(0, 2);
+        assert_eq!(
+            table_rows(&studio),
+            [
+                SqlRow::Schema(0, 0),
+                SqlRow::Schema(0, 2),
+                SqlRow::Table(0, 2)
+            ]
+        );
+
+        let refreshed = refresh(&dir, &studio.connections);
+        assert!(refreshed[0].expanded_schemas.contains("b"));
+
+        studio.toggle_schema(0, 2);
+        assert_eq!(table_rows(&studio).len(), 2);
+
+        assert_eq!(studio.connections[0].tables_title(), "Tablas");
+        assert_eq!(studio.connections[0].tables_count(), Some(3));
+        studio.connections[0].engine = Engine::Postgres;
+        assert_eq!(studio.connections[0].tables_title(), "Schemas");
+        assert_eq!(studio.connections[0].tables_count(), Some(2));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_lone_schema_starts_expanded_and_no_schema_adds_no_level() {
+        let dir = temp_dir("lone-schema");
+        let mut studio = SqlStudio {
+            connections: ensure_library(&dir).unwrap(),
+            ..SqlStudio::default()
+        };
+        studio.connections[0].tables_expanded = true;
+        studio.set_tables(0, vec![table("public", "t1")]);
+        assert_eq!(
+            table_rows(&studio),
+            [SqlRow::Schema(0, 0), SqlRow::Table(0, 0)]
+        );
+
+        studio.set_tables(0, vec![table("", "t1")]);
+        assert_eq!(table_rows(&studio), [SqlRow::Table(0, 0)]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn empty_library_seeds_an_example_connection_with_a_query() {
         let dir = temp_dir("empty-library");
@@ -904,8 +1134,15 @@ mod tests {
         let db_path = dir.join("datos.sqlite");
         sql::init_example_db(&db_path).unwrap();
 
-        let created =
-            create_connection(&dir, "local", Engine::Sqlite, &db_path.to_string_lossy()).unwrap();
+        let created = create_connection(
+            &dir,
+            "local",
+            Engine::Sqlite,
+            &db_path.to_string_lossy(),
+            false,
+            false,
+        )
+        .unwrap();
         assert!(created.join(CONNECTION_FILE).exists());
 
         let renamed = rename_connection(&created, "principal").unwrap();
@@ -929,8 +1166,15 @@ mod tests {
         let dir = temp_dir("query-crud");
         let db_path = dir.join("datos.sqlite");
         sql::init_example_db(&db_path).unwrap();
-        let connection_dir =
-            create_connection(&dir, "local", Engine::Sqlite, &db_path.to_string_lossy()).unwrap();
+        let connection_dir = create_connection(
+            &dir,
+            "local",
+            Engine::Sqlite,
+            &db_path.to_string_lossy(),
+            false,
+            false,
+        )
+        .unwrap();
 
         let created = create_query(&connection_dir, "listar", "SELECT 1;").unwrap();
         assert_eq!(read_query(&created).unwrap(), "SELECT 1;");
@@ -966,7 +1210,15 @@ mod tests {
         let dir = temp_dir("refresh");
         let db_path = dir.join("datos.sqlite");
         sql::init_example_db(&db_path).unwrap();
-        create_connection(&dir, "local", Engine::Sqlite, &db_path.to_string_lossy()).unwrap();
+        create_connection(
+            &dir,
+            "local",
+            Engine::Sqlite,
+            &db_path.to_string_lossy(),
+            false,
+            false,
+        )
+        .unwrap();
 
         let mut connections = list_connections(&dir);
         connections[0].expanded = true;
@@ -1001,14 +1253,22 @@ mod tests {
         let dir = temp_dir("secret-env");
         let db_path = dir.join("datos.sqlite");
         sql::init_example_db(&db_path).unwrap();
-        let connection_dir =
-            create_connection(&dir, "local", Engine::Sqlite, &db_path.to_string_lossy()).unwrap();
+        let connection_dir = create_connection(
+            &dir,
+            "local",
+            Engine::Sqlite,
+            &db_path.to_string_lossy(),
+            false,
+            false,
+        )
+        .unwrap();
 
         create_environment(
             &connection_dir,
             "prod",
             "postgres://user:s3cret@host/db",
             true,
+            false,
         )
         .unwrap();
 
@@ -1023,13 +1283,122 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_connection_keeps_its_value_out_of_the_toml() {
+        let dir = temp_dir("secret-conn");
+        let value = "postgres://ana:s3cret@host:5432/ventas";
+        let connection_dir =
+            create_connection(&dir, "ventas", Engine::Postgres, value, true, false).unwrap();
+
+        let toml_text = fs::read_to_string(connection_dir.join(CONNECTION_FILE)).unwrap();
+        assert!(!toml_text.contains("s3cret"));
+
+        let connection = load_connection(&connection_dir).unwrap();
+        assert_eq!(connection.engine, Engine::Postgres);
+        assert!(connection.environments[0].secret);
+        assert_eq!(env_value(&connection, DEFAULT_ENVIRONMENT), value);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(connection_dir.join(".env"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn update_environment_moves_the_value_between_toml_and_dotenv() {
+        let dir = temp_dir("update-env");
+        let connection_dir = create_connection(
+            &dir,
+            "ventas",
+            Engine::Postgres,
+            "postgres://ana:vieja@host/ventas",
+            false,
+            false,
+        )
+        .unwrap();
+        let toml_path = connection_dir.join(CONNECTION_FILE);
+        assert!(fs::read_to_string(&toml_path).unwrap().contains("vieja"));
+
+        // Plain -> secret: the new value lands in .env only.
+        let secret_value = "postgres://ana:nueva@host/ventas";
+        update_environment(
+            &connection_dir,
+            DEFAULT_ENVIRONMENT,
+            secret_value,
+            true,
+            false,
+        )
+        .unwrap();
+        let toml_text = fs::read_to_string(&toml_path).unwrap();
+        assert!(!toml_text.contains("vieja") && !toml_text.contains("nueva"));
+        let connection = load_connection(&connection_dir).unwrap();
+        assert!(connection.environments[0].secret);
+        assert_eq!(env_value(&connection, DEFAULT_ENVIRONMENT), secret_value);
+
+        // Secret -> plain: back in the toml, and gone from .env.
+        let plain_value = "postgres://ana@host/ventas";
+        update_environment(
+            &connection_dir,
+            DEFAULT_ENVIRONMENT,
+            plain_value,
+            false,
+            false,
+        )
+        .unwrap();
+        let connection = load_connection(&connection_dir).unwrap();
+        assert!(!connection.environments[0].secret);
+        assert_eq!(env_value(&connection, DEFAULT_ENVIRONMENT), plain_value);
+        assert!(http::read_dotenv(&connection_dir).is_empty());
+
+        assert!(
+            update_environment(&connection_dir, "no-existe", plain_value, false, false).is_err()
+        );
+        assert!(
+            update_environment(&connection_dir, DEFAULT_ENVIRONMENT, "  ", false, false).is_err()
+        );
+    }
+
+    #[test]
+    fn read_only_is_stored_and_survives_renames_and_copies() {
+        let dir = temp_dir("read-only");
+        let path =
+            create_connection(&dir, "dwh", Engine::Postgres, "postgres://h/b", true, true).unwrap();
+        rename_environment(&path, DEFAULT_ENVIRONMENT, "prod").unwrap();
+        duplicate_environment(&path, "prod").unwrap();
+        create_environment(&path, "dev", "postgres://h/dev", false, false).unwrap();
+        let flags = |dir: &Path| -> Vec<bool> {
+            let connection = load_connection(dir).unwrap();
+            connection
+                .environments
+                .iter()
+                .map(|e| e.read_only)
+                .collect()
+        };
+        assert_eq!(flags(&path), [true, true, false]);
+        update_environment(&path, "prod", "postgres://h/b", true, false).unwrap();
+        assert_eq!(flags(&path), [false, true, false]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn rename_duplicate_and_delete_an_environment() {
         let dir = temp_dir("env-crud");
         let db_path = dir.join("datos.sqlite");
         sql::init_example_db(&db_path).unwrap();
-        let connection_dir =
-            create_connection(&dir, "local", Engine::Sqlite, &db_path.to_string_lossy()).unwrap();
-        create_environment(&connection_dir, "staging", "secreta", true).unwrap();
+        let connection_dir = create_connection(
+            &dir,
+            "local",
+            Engine::Sqlite,
+            &db_path.to_string_lossy(),
+            false,
+            false,
+        )
+        .unwrap();
+        create_environment(&connection_dir, "staging", "secreta", true, false).unwrap();
 
         rename_environment(&connection_dir, "staging", "qa").unwrap();
         let connection = load_connection(&connection_dir).unwrap();

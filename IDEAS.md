@@ -67,3 +67,29 @@ Diferencial concreto en el pitch: *"te entregamos la implementación y la docume
 - Preview de notebooks `.ipynb`
 - Editar CSV/JSON inline
 - Preview de PDFs (texto extraído)
+
+---
+
+## 6. KeePass como origen de secretos para SQL y HTTP
+
+Que una conexión de `:@sql` o un environment de `:@http` pueda apuntar a una entrada de la base KeePass, en vez de guardar la clave en `.env`:
+
+```
+kp://Trabajo/Servidor#password
+```
+
+- Pide la clave maestra al conectar o enviar, si la base está bloqueada
+- El secreto no se escribe en ningún archivo
+- Candidata a función fuerte de la v0.2
+
+---
+
+## 7. Exportar resultados SQL
+
+`:export` en `:@sql` para guardar el resultado como CSV o JSON, o mandarlo directo a `mdnav share`, que ya entiende esos tipos. Es chica: buena candidata para después de la v0.1.17.
+
+---
+
+## 8. Códigos TOTP en KeePass
+
+Mostrar en `:@kp` el código TOTP de la entrada con la cuenta regresiva, y copiarlo con una tecla. Sigue siendo solo lectura.

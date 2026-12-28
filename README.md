@@ -6,6 +6,7 @@ Workspace de terminal para el día a día del desarrollador: explorá y editá t
 - **Preview**: código de cualquier lenguaje con syntax highlighting, Markdown renderizado con índice, links y diagramas Mermaid.
 - **Studio HTTP** (`:@http`): cliente de APIs con collections [OpenCollection](https://www.opencollection.com/) versionables en git, environments, secretos en `.env`.
 - **Studio SQL** (`:@sql`): conexiones y queries guardadas para SQLite, PostgreSQL y MySQL, con resultados paginados, TLS y explorador de tablas y columnas.
+- **Studio KeePass** (`:@kp`): abre una base `.kdbx` en solo lectura, con búsqueda y copia de claves al portapapeles con borrado automático.
 - **Git**: estado en el árbol y status, diff, commit, push, branches y stash desde la paleta.
 - **Compartir** (`mdnav share`): links efímeros para logs, JSON, CSV, diffs o texto.
 
@@ -83,7 +84,7 @@ Opciones: `--title <texto>`, `--ttl <segundos>` (por defecto 3600), `--open` (ab
 | `Shift+T` | tabla de contenidos |
 | `Shift+M` | acciones Mermaid |
 
-El preview muestra la ruta del archivo actual en el titulo y metadata breve en la barra inferior.
+El preview muestra la ruta del archivo actual en el titulo y metadata breve en la barra inferior. Un archivo que no es texto (PDF, planilla, imagen...) no se vuelca en pantalla: `Enter` una vez muestra qué es y otra vez lo abre con el programa del sistema.
 
 ### Selección y copia
 
@@ -99,7 +100,7 @@ El preview muestra la ruta del archivo actual en el titulo y metadata breve en l
 
 Presioná `:` para abrir y escribí el comando. La paleta chica prioriza tus comandos recientes y muestra sugerencias por prefijo mientras tipeás; tambien entiende algunas intenciones (`buscar`, `copiar`, `indice`, `recientes`). Usá `:@commands` para abrir el catálogo grande agrupado por secciones, con todos los comandos y su descripción.
 
-`:q` `:files` `:find` `:grep` `:marks` `:recent` `:create` `:git` `:@http` `:@sql` `:@jsonviewer` `:select` `:edit` `:rename` `:move` `:copy` `:delete` `:copypath` `:goto` `:toc` `:mermaid` `:fullscreen` `:bookmark` `:bookmarks` `:gitinfo` `:split1..5` `:sort` `:treeinfo` `:undo` `:@commands`
+`:q` `:files` `:find` `:grep` `:marks` `:recent` `:create` `:git` `:@http` `:@sql` `:@kp` `:@jsonviewer` `:select` `:edit` `:rename` `:move` `:copy` `:delete` `:copypath` `:goto` `:toc` `:mermaid` `:fullscreen` `:bookmark` `:bookmarks` `:gitinfo` `:split1..5` `:sort` `:treeinfo` `:undo` `:@commands`
 
 `:recent` abre los ultimos archivos visitados. `:marks` abre un popup filtrable con los bookmarks guardados. `:find` mantiene resaltada la ultima busqueda en el preview hasta abrir otro archivo o limpiar la busqueda. `:grep` busca texto en los archivos visibles del arbol y salta al resultado elegido.
 
@@ -180,9 +181,34 @@ sql/
     └── listar-notas.sql   # una query por archivo
 ```
 
-La primera vez aparece `ejemplo`, una conexión SQLite con una tabla `notas` y la query `listar-notas`. `c` crea otra conexión: pide el nombre, el motor y el valor de su entorno `default`. `n` agrega una query.
+La primera vez aparece `ejemplo`, una conexión SQLite con una tabla `notas` y la query `listar-notas`. `c` abre el formulario de conexión nueva y `e` el de una existente. `n` agrega una query.
 
-El valor de un entorno depende del motor:
+**Formulario de conexión.** `c` (conexión nueva), `Shift+E` (entorno nuevo en la conexión del cursor) y `e` (editar) abren el mismo formulario, con un campo por dato en vez de un connection string escrito a mano:
+
+| Campo | Qué es |
+|-------|--------|
+| Nombre / Entorno | nombre de la conexión, o del entorno si es uno nuevo |
+| Motor | `postgres`, `mysql` o `sqlite`; solo se elige al crear la conexión |
+| Host, Puerto, Usuario, Clave, Base | los datos del servidor. El puerto arranca en el default del motor (5432 o 3306) y la clave se ve como `•••` |
+| TLS | solo PostgreSQL: `auto`, `obligatorio` o `desactivado` (el `sslmode` del connection string) |
+| Certificado | `validar` o `no validar`, para un servidor con certificado autofirmado o de una CA interna |
+| Secreto | si el valor va al `.env` de la conexión (por defecto sí) o queda en `connection.toml` |
+| Archivo | con SQLite, la ruta del `.sqlite` en vez de todo lo anterior. `~/` se expande |
+
+| Tecla | Acción |
+|-------|--------|
+| `Tab` / `Shift+Tab` o `↓` / `↑` | campo siguiente / anterior |
+| `←` / `→` o `Espacio` | cambiar el valor de Motor, TLS, Certificado y Secreto |
+| `Ctrl+T` o `F5` | probar la conexión sin guardar: muestra la versión del servidor o el error. Espera hasta 8 segundos |
+| `Ctrl+R` | mostrar u ocultar la clave |
+| `Enter` | guardar |
+| `Esc` | cancelar |
+
+Si ya tenés el connection string, pegalo entero en **Host**: al cambiar de campo, probar o guardar se reparte en los campos (y al crear una conexión, también elige el motor). Usuario, clave y base se escapan al guardar, así que una clave con `@`, `/` o `:` funciona sin tocarla.
+
+`e` sobre un entorno edita ese entorno; sobre una conexión, el entorno activo. Guardar una edición descarta la lista de `Tablas` en memoria, que venía del valor anterior. Un valor que el formulario no sabe separar (por ejemplo un DSN de PostgreSQL `host=... user=...`) se edita como un solo campo de texto y no se reescribe.
+
+Lo que queda guardado es lo mismo de siempre, un solo valor por entorno, que depende del motor:
 
 | Motor | Se escribe como | Valor del entorno |
 |-------|-----------------|-------------------|
@@ -196,13 +222,24 @@ Para ejecutar hace falta una conexión activa y un entorno. `Enter` sobre una co
 
 | Tecla | Acción |
 |-------|--------|
-| `j` / `k` o `↑` / `↓` | moverse en el árbol; en el resultado, filas |
-| `h` / `l` o `←` / `→` | en el resultado, columnas |
+| `j` / `k` o `↑` / `↓` | moverse en el árbol; en el resultado, de fila |
+| `h` / `l` o `←` / `→` | en el resultado, de columna; `Inicio` / `Fin` van a la primera y la última, `g` / `G` a la primera y la última fila |
+| `Ctrl+C` | en la query, copiarla completa |
+| `Ctrl+Z` | en la query, deshacer |
+| `v` / `V`, `Shift+flechas` | en el resultado, seleccionar celdas / filas enteras; `Ctrl+A` toda la página, `Esc` suelta |
+| `y` / `Y` | en el resultado, copiar la celda o la selección / lo mismo con los títulos |
+| `Shift+0` | con el foco en el resultado, pantalla completa o volver |
 | `Tab` / `Shift+Tab` | árbol → query → resultado (`Shift+Tab` al revés) |
-| `Enter` | en el árbol, activar conexión, elegir entorno, abrir query o desplegar `Tablas` y una tabla; en la query, ejecutar |
-| letra | en la query, escribe; `Backspace` borra |
-| `c` | conexión nueva: nombre, motor y valor |
-| `Shift+E` | entorno nuevo: nombre, valor (ruta o connection string, según el motor) y si es secreto (`y` / `n`) |
+| `Enter` | en el árbol, activar conexión, elegir entorno, abrir query o desplegar `Tablas` y una tabla; en la query, bajar de línea |
+| `F5` | en la query o el resultado, ejecutar |
+| `F4` | en la query, agrandar el editor a todo el alto o volver |
+| letra | en la query, escribe; `Backspace` y `Supr` borran |
+| `←` / `→` / `↑` / `↓`, `Inicio` / `Fin` | en la query, mover el cursor; `Ctrl+←` / `Ctrl+→` salta de a una palabra |
+| `Tab` con sugerencias | en la query, completar con la elegida (`↑` / `↓` eligen, `Esc` cierra la lista) |
+| `Ctrl+Espacio` | en la query, pedir sugerencias sin escribir nada |
+| `c` | conexión nueva (formulario) |
+| `e` | editar la conexión o el entorno del cursor (formulario) |
+| `Shift+E` | entorno nuevo en la conexión del cursor (formulario) |
 | `n` | query nueva con el texto del editor |
 | `r` | renombrar (el nombre no puede llevar `.` ni `/`) |
 | `y` | duplicar la conexión, el entorno o la query |
@@ -210,19 +247,80 @@ Para ejecutar hace falta una conexión activa y un entorno. `Enter` sobre una co
 | `PgDn` / `PgUp` | página siguiente / anterior del resultado |
 | `Esc` | salir del estudio |
 
-Cada conexión puede tener varios entornos (dev, staging, prod...), cada uno con su valor. Un entorno secreto no guarda el valor en `connection.toml`: va al `.env` de la conexión, bajo el nombre del entorno en mayúsculas. El entorno `default` que crea `c` no es secreto: si el connection string lleva una clave, creá un entorno secreto con `Shift+E`. Duplicar una conexión copia la carpeta entera, `.env` incluido.
+Cada conexión puede tener varios entornos (dev, staging, prod...), cada uno con su valor. Un entorno secreto no guarda el valor en `connection.toml`: va al `.env` de la conexión, bajo el nombre del entorno en mayúsculas. En PostgreSQL y MySQL el formulario marca **Secreto** por defecto, porque el connection string suele llevar la clave; `e` permite cambiarlo después y mueve el valor de un archivo al otro. Duplicar una conexión copia la carpeta entera, `.env` incluido.
 
-**TLS (PostgreSQL y MySQL):** para el caso común no hay que configurar nada. PostgreSQL respeta el `sslmode` del connection string: por defecto (`prefer`) usa TLS si el servidor lo soporta y si no sigue en texto plano, y el certificado se valida contra los certificados raíz del sistema. MySQL hace lo mismo a mano: intenta con TLS y, si el servidor responde que no lo soporta, reintenta sin cifrar. Para un servidor con certificado autofirmado o de una CA interna, agregá `sslinsecure=true` (o `sslinsecure=1`) a los parámetros de la URL, por ejemplo `postgres://usuario:clave@host:5432/base?sslmode=require&sslinsecure=true`: la conexión sigue cifrada, pero no se valida quién firmó el certificado. mdnav saca ese parámetro antes de pasarle la URL al driver.
+**TLS (PostgreSQL y MySQL):** para el caso común no hay que configurar nada. PostgreSQL respeta el `sslmode` del connection string: por defecto (`prefer`) usa TLS si el servidor lo soporta y si no sigue en texto plano, y el certificado se valida contra los certificados raíz del sistema. MySQL hace lo mismo a mano: intenta con TLS y, si el servidor responde que no lo soporta, reintenta sin cifrar. Para un servidor con certificado autofirmado o de una CA interna, poné **Certificado** en `no validar` en el formulario, que agrega `sslinsecure=true` (o `sslinsecure=1`) a los parámetros de la URL, por ejemplo `postgres://usuario:clave@host:5432/base?sslmode=require&sslinsecure=true`: la conexión sigue cifrada, pero no se valida quién firmó el certificado. mdnav saca ese parámetro antes de pasarle la URL al driver.
 
-**Tablas:** `Enter` sobre la rama `Tablas` de una conexión lista sus tablas usando el entorno activo de esa conexión (o el único que tenga), y `Enter` sobre una tabla muestra sus columnas con el tipo, 🔑 si es primary key y `NOT NULL` si no acepta nulos. Mientras carga se ve `Tablas (cargando...)`, después la cantidad de tablas; si falla se ve el error y otro `Enter` reintenta. En SQLite salen las tablas de `sqlite_master` (sin las internas `sqlite_*`), en PostgreSQL las del schema `public` y en MySQL las de la base del connection string. La lista se carga una vez y queda en memoria hasta que salís del estudio: después `Enter` solo la pliega o la despliega, aunque cambies de entorno. Se carga un esquema por vez.
+**Tablas:** `Enter` sobre la rama `Tablas` de una conexión (`Schemas` en PostgreSQL) lista sus tablas usando el entorno activo de esa conexión (o el único que tenga), y `Enter` sobre una tabla muestra sus columnas con el tipo, 🔑 si es primary key y `NOT NULL` si no acepta nulos. Mientras carga se ve `Tablas (cargando...)`, después la cantidad de tablas (o de schemas); si falla se ve el error y otro `Enter` reintenta. En SQLite salen las tablas de `sqlite_master` (sin las internas `sqlite_*`), en PostgreSQL las tablas y vistas de todos los schemas que el usuario puede leer, agrupadas por schema (`Enter` sobre un schema lo despliega), y en MySQL las de la base del connection string. La lista se carga una vez y queda en memoria hasta que salís del estudio: después `Enter` solo la pliega o la despliega, aunque cambies de entorno. Se carga un esquema por vez.
 
-Ejecutar con `Enter` escribe la query en su `.sql` si vino del árbol, y la escritura es atómica. No hay otro guardado. Si salís con texto que no guardaste ni ejecutaste, pregunta `g` guardar, `d` descartar o `Esc` seguir editando; si ese texto no tiene archivo, `g` pide un nombre y lo guarda como query nueva.
+Ejecutar con `F5` escribe la query en su `.sql` si vino del árbol, y la escritura es atómica. No hay otro guardado. Si salís con texto que no guardaste ni ejecutaste, pregunta `g` guardar, `d` descartar o `Esc` seguir editando; si ese texto no tiene archivo, `g` pide un nombre y lo guarda como query nueva.
 
 Cada ejecución corre una sola sentencia y abre su propia conexión. Un `SELECT` trae el resultado de a 200 filas: `PgDn` vuelve a correr la última query ejecutada (no la que estés escribiendo) desde la fila siguiente y `PgUp` vuelve a la página anterior. La barra inferior muestra `Filas X-Y` y avisa si hay más. Un `INSERT`, `UPDATE`, `DELETE` o DDL muestra las filas afectadas. Las celdas se truncan al ancho de la columna y `NULL` se ve como `NULL`. En SQLite un blob se ve como `<blob N bytes>`; en PostgreSQL un tipo que mdnav no sabe mostrar (arrays, intervalos, `bytea`...) se ve como `<tipo no soportado>`, por ejemplo `<bytea no soportado>`; en MySQL todo valor se muestra como texto.
+
+**Solo lectura:** la opción **Solo lectura** del formulario es por entorno, así `prod` puede tenerla y `dev` no. La base misma rechaza cualquier cambio (`INSERT`, `UPDATE`, `DELETE`, `DROP`...), y el árbol y el título de la query lo muestran con `[solo lectura]`. Evita accidentes; no reemplaza a un usuario sin permiso de escritura.
+
+**Varias líneas:** `Enter` baja de línea y nunca ejecuta, y pegar un texto respeta sus saltos. Los números marcan las líneas de la query: una fila sin número es la continuación de una línea que no entró a lo ancho. El panel crece con la query hasta la mitad del alto.
+
+**Copiar resultados:** una celda sola se copia tal cual y varias van separadas por tabs, listas para pegar en una planilla. Se copia el valor completo aunque en pantalla salga cortado (`…`), y solo entran las filas de la página cargada.
+
+**Sugerencias:** mientras escribís la query aparecen los schemas y tablas que coinciden, y las columnas de las tablas que ya están en la query (también por alias: `j.`). Salen de la misma lista que el árbol, que se carga sola la primera vez que escribís.
 
 Las consultas salen en un thread aparte: la UI no se congela. Mientras una corre, `x` en el resultado la cancela según el motor: SQLite la interrumpe directamente, PostgreSQL manda el pedido de cancelación del protocolo por una conexión aparte y MySQL abre otra conexión y ejecuta `KILL QUERY` sobre la de la consulta, así que el usuario necesita permiso para hacerlo. Si la conexión todavía no terminó de abrirse, `x` no hace nada. `Esc` sale del estudio abandonándola.
 
 **Fuera de alcance por ahora:** otros motores además de SQLite, PostgreSQL y MySQL, cambiar el motor de una conexión desde el estudio, schemas de PostgreSQL fuera de `public` en `Tablas` y recargar `Tablas` sin salir del estudio.
+
+## Studio KeePass
+
+`Enter` sobre un archivo `.kdbx` del árbol abre el estudio y pide la clave maestra. `:@kp` hace lo mismo con el `.kdbx` bajo el cursor o, si no hay uno, con la última base que se abrió. Los `.kdbx` se ven en el árbol también en modo solo Markdown.
+
+La base se abre en **solo lectura**: el estudio no crea, edita ni guarda nada.
+
+| Tecla | Acción |
+|-------|--------|
+| `j` / `k` o `↑` / `↓` | mover |
+| `Enter` | abrir o cerrar un grupo |
+| `l` / `h` o `→` / `←` | abrir un grupo / cerrarlo o subir al grupo que lo contiene |
+| `/` | buscar por título, usuario, URL, notas y tags |
+| `p` | copiar la clave |
+| `u` / `w` | copiar el usuario / la URL |
+| `v` | mostrar u ocultar la clave de la entrada elegida |
+| `Tab` | pasar el foco entre el árbol y el detalle; con el foco en el detalle, `j` / `k` mueven un cursor por sus líneas |
+| `y` o `Enter` (en el detalle) | copiar el valor de la línea elegida |
+| `Shift+Y` | modo selección en el detalle: `h` `j` `k` `l` mueven el cursor, `y` marca el inicio y `y` de nuevo copia; `Esc` sale |
+| `PageDown` / `PageUp` | desplazar el detalle desde cualquier panel |
+| `Shift+1..5` | ajustar la proporción entre paneles |
+| `Shift+0` | pantalla completa del panel enfocado |
+| `Shift+L` | bloquear: vuelve a pedir la clave maestra |
+| `Esc` | limpiar la búsqueda o cerrar el estudio |
+
+**Qué se cuida:**
+
+- La clave maestra no se guarda: vive solo mientras se escribe y se borra de memoria al usarla. En la configuración queda únicamente la ruta de la última base.
+- Las claves y los campos protegidos se ven como `••••••••` hasta apretar `v`, y se vuelven a ocultar al mover el cursor.
+- La búsqueda no mira claves ni campos protegidos, y saltea la papelera.
+- `y` y el modo selección copian solo valores: sin bordes, etiquetas ni relleno, y una línea partida por el ancho del panel sale entera. Un valor oculto no se copia; si se mostró con `v`, se copia y se trata como la clave.
+- Una clave copiada se borra del portapapeles a los 15 segundos, solo si el portapapeles todavía la tiene. Al salir de mdnav se borra en el momento.
+- El estudio se bloquea solo a los 5 minutos sin tocar una tecla, y al cerrarlo. Una clave maestra a medio escribir también se borra a los 5 minutos.
+- El contenido de la base no pasa por el preview ni por `mdnav share`.
+
+En Wayland todas las copias de mdnav (también `:copypath`) usan `wl-copy` (paquete `wl-clipboard`), así el texto sigue disponible al salir; las claves además se marcan como sensibles para los gestores de portapapeles.
+
+**Fuera de alcance por ahora:** crear o editar entradas, bases que se abren con archivo de clave o YubiKey, códigos TOTP y adjuntos.
+
+## Notas
+
+`:@notes` abre una nota en blanco lista para escribir. Se guarda sola al dejar de escribir y al salir; una nota vacía no deja archivo. El título es la primera línea.
+
+| Tecla | Acción |
+|-------|--------|
+| `Ctrl+O` o `Ctrl+F` | buscar y abrir: filtra por todo el texto, sin distinguir mayúsculas ni acentos |
+| `Ctrl+N` | nota nueva |
+| `Ctrl+C` | copiar la nota completa |
+| `Ctrl+Z` | deshacer |
+| `Ctrl+X` dos veces | en la lista, mandar la nota a la papelera |
+| `Esc` | en la lista, volver a la nota; en la nota, guardar y salir |
+
+Son archivos `.md` en `~/.config/mdnav/notes` (`%APPDATA%\mdnav\notes` en Windows); `notes_dir` en `config.toml` la cambia. Si otro programa modificó la nota abierta, mdnav guarda la suya en un archivo aparte.
 
 ## Settings
 

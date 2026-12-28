@@ -66,6 +66,7 @@ impl FileFilter {
         !self.only_mds
             || is_markdown_file(path)
             || is_postman_export(path)
+            || is_keepass_file(path)
             || (self.in_collection && is_yaml_file(path))
     }
 }
@@ -372,6 +373,14 @@ fn is_markdown_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// A KeePass database. Shown in the tree even in Markdown-only mode, since
+/// `Enter` on it opens the `:@kp` studio.
+pub fn is_keepass_file(path: &Path) -> bool {
+    path.extension()
+        .map(|ext| ext.to_string_lossy().eq_ignore_ascii_case("kdbx"))
+        .unwrap_or(false)
+}
+
 pub fn parent_dir_if_within(root: &Path, path: &Path) -> Option<PathBuf> {
     let parent = path.parent()?.to_path_buf();
     if parent.starts_with(root) {
@@ -456,6 +465,7 @@ mod tests {
         fs::write(temp.path().join("compose.yml"), "services: {}").unwrap();
         fs::write(temp.path().join("shop.postman_collection.json"), "{}").unwrap();
         fs::write(temp.path().join("data.json"), "{}").unwrap();
+        fs::write(temp.path().join("claves.KDBX"), "").unwrap();
         fs::write(api.join("opencollection.yml"), "opencollection: 1.0.0").unwrap();
         fs::write(api.join(".env"), "TOKEN=x").unwrap();
         fs::write(users.join("get.yml"), "http: {}").unwrap();
@@ -475,6 +485,7 @@ mod tests {
                 "users",
                 "get.yml",
                 "opencollection.yml",
+                "claves.KDBX",
                 "shop.postman_collection.json"
             ],
             "YAML outside a collection, .env and other JSON stay hidden"

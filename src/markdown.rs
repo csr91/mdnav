@@ -3,6 +3,7 @@ use std::sync::OnceLock;
 
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -71,11 +72,24 @@ pub struct PreviewDocument {
     pub links: Vec<LinkTarget>,
     pub mermaid_blocks: usize,
     pub mermaid_diagrams: Vec<MermaidBlock>,
+    /// The file is not text: `lines` only describe it.
+    pub binary: bool,
 }
 
 pub fn load_preview(path: &Path) -> Result<PreviewDocument> {
-    let bytes = fs::read(path).with_context(|| format!("No se pudo leer {}", path.display()))?;
-    let content = String::from_utf8_lossy(&bytes).into_owned();
+    let unreadable = || format!("No se pudo leer {}", path.display());
+    // The start is enough to tell, and a video never gets loaded whole.
+    let mut file = fs::File::open(path).with_context(unreadable)?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(SNIFF_BYTES)
+        .read_to_end(&mut bytes)
+        .with_context(unreadable)?;
+    if is_binary(&bytes) {
+        return Ok(render_binary_file(path));
+    }
+    file.read_to_end(&mut bytes).with_context(unreadable)?;
+    let content = printable(&String::from_utf8_lossy(&bytes));
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -85,6 +99,98 @@ pub fn load_preview(path: &Path) -> Result<PreviewDocument> {
         Ok(render_preview(path, &content))
     } else {
         Ok(render_source_file(path, &content, &ext))
+    }
+}
+
+const SNIFF_BYTES: u64 = 8 * 1024;
+
+/// Whether a file starting with `bytes` is not text. Text in an old encoding
+/// has a stray invalid byte here and there; binaries are full of them.
+fn is_binary(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"%PDF-") || bytes.contains(&0) {
+        return true;
+    }
+    let invalid: usize = bytes.utf8_chunks().map(|chunk| chunk.invalid().len()).sum();
+    invalid * 10 > bytes.len() * 3
+}
+
+/// Drops the control characters: the terminal would obey them and garble the
+/// whole screen.
+fn printable(content: &str) -> String {
+    content
+        .replace("\r\n", "\n")
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
+/// Documents and media that are safe to hand to the system's program. An
+/// executable is not: opening it could run it.
+pub fn opens_externally(path: &Path) -> bool {
+    let ext = path.extension().and_then(|ext| ext.to_str());
+    matches!(
+        ext.unwrap_or("").to_lowercase().as_str(),
+        "pdf"
+            | "xlsx"
+            | "xls"
+            | "ods"
+            | "docx"
+            | "doc"
+            | "odt"
+            | "pptx"
+            | "ppt"
+            | "odp"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "ico"
+            | "tiff"
+            | "tif"
+            | "mp4"
+            | "mkv"
+            | "webm"
+            | "mov"
+            | "avi"
+            | "mp3"
+            | "wav"
+            | "ogg"
+            | "flac"
+            | "zip"
+            | "7z"
+            | "rar"
+            | "tar"
+            | "gz"
+            | "epub"
+    )
+}
+
+fn render_binary_file(path: &Path) -> PreviewDocument {
+    let ext = path.extension().and_then(|ext| ext.to_str());
+    let kind = ext.map_or(String::new(), |ext| format!(" {}", ext.to_uppercase()));
+    let hint = if opens_externally(path) {
+        "Enter lo abre con el programa del sistema."
+    } else {
+        "No hay vista previa para este tipo de archivo."
+    };
+    let lines = [
+        format!("Archivo{kind}: no es texto."),
+        String::new(),
+        hint.to_string(),
+    ];
+    PreviewDocument {
+        lines: lines
+            .into_iter()
+            .map(|text| PreviewLine {
+                text,
+                kind: PreviewLineKind::Normal,
+                highlights: vec![],
+            })
+            .collect(),
+        binary: true,
+        ..PreviewDocument::default()
     }
 }
 
@@ -104,6 +210,7 @@ fn render_source_file(_path: &Path, content: &str, language: &str) -> PreviewDoc
         links: vec![],
         mermaid_blocks: 0,
         mermaid_diagrams: vec![],
+        binary: false,
     }
 }
 
@@ -390,6 +497,7 @@ pub fn render_preview(current_path: &Path, markdown: &str) -> PreviewDocument {
         links,
         mermaid_blocks,
         mermaid_diagrams,
+        binary: false,
     }
 }
 
@@ -1267,6 +1375,39 @@ fn trim_canvas(canvas: Vec<Vec<char>>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binaries_are_described_and_text_is_shown_without_control_characters() {
+        let dir = std::env::temp_dir().join(format!("mdnav-binary-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let load = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            fs::write(&path, bytes).unwrap();
+            load_preview(&path).unwrap()
+        };
+
+        assert!(load("a.pdf", b"%PDF-1.4\n5 0 obj").binary);
+        assert!(load("a.xlsx", b"PK\x03\x04\x14\x00\x06\x00").binary);
+        assert!(load("sin_extension", &[0xd3, 0xc1, 0x1b, 0xfe, 0x41]).binary);
+
+        let log = load("a.log", b"\x1b[31mrojo\x1b[0m\x07\r\nfin");
+        assert!(!log.binary);
+        assert_eq!(log.lines[0].text, "[31mrojo[0m");
+        assert_eq!(log.lines[1].text, "fin");
+        assert!(!load("latin1.txt", b"a\xf1o de la canci\xf3n").binary);
+        assert!(!load("vacio.txt", b"").binary);
+        // A multibyte char cut by the sample is not a sign of a binary.
+        let long = "ñ".repeat(9000);
+        assert_eq!(
+            load("largo.txt", format!("a{long}").as_bytes()).lines[0]
+                .text
+                .chars()
+                .count(),
+            9001
+        );
+        assert!(!opens_externally(Path::new("setup.exe")));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn preview_extracts_headings_links_code_and_mermaid() {

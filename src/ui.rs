@@ -15,10 +15,15 @@ use crate::{
     },
     config::{config_path, TreeInfoMode},
     http::{self, HttpResponse},
+    keepass_studio::{KpFocus, KpRowKind, KpStudio},
+    notes::{NoteList, Notes},
     sql::QueryResult,
+    sql_form::{SqlConnForm, SqlFormTest},
+    sql_grid::ResultGrid,
     sql_studio::{SqlFocus, SqlPromptKind, SqlRow},
     strings::Strings,
     studio::{self, CellCol, EditorCursor, EditorTab, StudioPanel, StudioPrompt},
+    text_editor::TextEditor,
 };
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -33,6 +38,10 @@ pub fn render(frame: &mut Frame, app: &App) {
         render_http_studio(frame, areas[0], app);
     } else if app.sql.active {
         render_sql_studio(frame, areas[0], app);
+    } else if app.kp.active {
+        render_kp_studio(frame, areas[0], &app.kp, &app.status);
+    } else if app.notes.active {
+        render_notes(frame, areas[0], &app.notes);
     } else if app.json_viewer_active {
         render_json_viewer(frame, areas[0], app);
     } else if app.fullscreen == FullscreenPanel::Tree {
@@ -83,23 +92,59 @@ pub fn render(frame: &mut Frame, app: &App) {
     } else if app.sql.active {
         let text = if app.sql.exit_prompt {
             String::from("SQL  g guarda y sale · d descarta · Esc sigue editando")
+        } else if app.sql.form.is_some() {
+            String::from(
+                "SQL  Tab/↑↓ campo · ←/→ opcion · Ctrl+T probar · Ctrl+R ver clave · Enter guarda · Esc cancela",
+            )
         } else if app.sql.prompt.is_some() {
             String::from("SQL  Enter confirma · Esc cancela")
         } else {
             match app.sql.focus {
                 SqlFocus::Tree => String::from(
-                    "SQL  j/k mover · Enter abrir/activar · c conexion · Shift+E entorno · n query · r renombrar · y duplicar · x borrar · Tab · Esc",
+                    "SQL  j/k mover · Enter abrir/activar · c conexion · e editar · Shift+E entorno · n query · r renombrar · y duplicar · x borrar · Tab · Esc",
                 ),
-                SqlFocus::Query => String::from("SQL  Enter ejecuta · Tab cambia de panel · Esc cierra"),
+                SqlFocus::Query if !app.sql.query_input.suggestions.is_empty() => String::from(
+                    "SQL  Tab completa · ↑/↓ elegir · Esc cierra la lista · F5 ejecuta",
+                ),
+                SqlFocus::Query => String::from(
+                    "SQL  F5 ejecuta · Enter baja de linea · Ctrl+C copia todo · Ctrl+Z deshace · Ctrl+Espacio sugerencias · F4 agranda · Tab · Esc",
+                ),
                 SqlFocus::Results => {
                     if app.sql.in_flight.is_some() {
                         String::from("SQL  x cancela la consulta · Esc cierra")
                     } else {
                         String::from(
-                            "SQL  j/k filas · h/l columnas · PageDown/PageUp paginas · Tab · Esc cierra",
+                            "SQL  y copia (Y con titulos) · v selecciona · V filas · Ctrl+A todo · Shift+0 pantalla completa · PgDn/PgUp paginas · F5 · Tab · Esc",
                         )
                     }
                 }
+            }
+        };
+        Paragraph::new(Line::from(Span::styled(
+            text,
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .block(Block::default().borders(Borders::TOP))
+    } else if app.kp.active {
+        Paragraph::new(Line::from(Span::styled(
+            app.kp.footer(),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .block(Block::default().borders(Borders::TOP))
+    } else if app.notes.active {
+        let text = match &app.notes.list {
+            Some(list) if list.confirm_delete => {
+                "NOTAS  Ctrl+X otra vez la manda a la papelera · Esc cancela"
+            }
+            Some(_) => {
+                "NOTAS  Escribi para buscar · ↑/↓ elegir · Enter abre · Ctrl+N nueva · Ctrl+X borrar · Esc vuelve"
+            }
+            None => {
+                "NOTAS  Ctrl+O buscar/abrir · Ctrl+N nueva · Ctrl+C copiar todo · Ctrl+Z deshacer · Esc guarda y sale"
             }
         };
         Paragraph::new(Line::from(Span::styled(
@@ -288,6 +333,9 @@ fn mode_label(app: &App) -> (&'static str, Color) {
             }
             if app.sql.active {
                 return ("SQL", Color::Green);
+            }
+            if app.kp.active {
+                return ("KEEPASS", Color::Green);
             }
             if app.json_viewer_active {
                 return ("JSON", Color::Green);
@@ -1213,6 +1261,11 @@ fn studio_panes(area: Rect) -> StudioPanes {
 // ── SQL studio (phase 2: tree-backed connection/query library) ──────────────
 
 fn render_sql_studio(frame: &mut Frame, area: Rect, app: &App) {
+    if app.sql.result_expanded && app.sql.focus == SqlFocus::Results {
+        render_sql_results(frame, area, app);
+        render_sql_popups(frame, app);
+        return;
+    }
     let columns = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(32), Constraint::Min(20)])
@@ -1220,19 +1273,134 @@ fn render_sql_studio(frame: &mut Frame, area: Rect, app: &App) {
 
     render_sql_tree(frame, columns[0], app);
 
+    // The query field grows with its text up to half the height, or takes
+    // it all while it has the focus and F4 expanded it.
+    let editor = &app.sql.query_input;
+    let query_width = columns[1].width.saturating_sub(2) as usize;
+    let text_width = query_width.saturating_sub(editor.gutter()).max(1);
+    let most = (columns[1].height / 2).max(3);
+    let query_height = (editor.rows(text_width).len() as u16 + 2).min(most);
+    if app.sql.query_expanded && app.sql.focus == SqlFocus::Query {
+        render_sql_query_field(frame, columns[1], app);
+        render_sql_suggestions(frame, columns[1], app);
+        render_sql_popups(frame, app);
+        return;
+    }
     let right = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(3)])
+        .constraints([Constraint::Length(query_height), Constraint::Min(3)])
         .split(columns[1]);
 
     render_sql_query_field(frame, right[0], app);
     render_sql_results(frame, right[1], app);
+    render_sql_suggestions(frame, right[0], app);
+    render_sql_popups(frame, app);
+}
 
+fn render_sql_popups(frame: &mut Frame, app: &App) {
     if app.sql.exit_prompt {
         render_sql_exit_popup(frame);
+    } else if app.sql.form.is_some() {
+        render_sql_form_popup(frame, app);
     } else if app.sql.prompt.is_some() {
         render_sql_prompt_popup(frame, app);
     }
+}
+
+/// The connection form: one row per field, the focused one marked, and a
+/// last line with the validation error or the "probar conexion" result.
+fn render_sql_form_popup(frame: &mut Frame, app: &App) {
+    let Some(form) = app.sql.form.as_ref() else {
+        return;
+    };
+    let fields = form.fields();
+    let focused = form.focused();
+    let area = frame.area();
+    let width = 72.min(area.width.saturating_sub(4)).max(30);
+    // Rows, a blank line, the status line (room for it to wrap) and borders.
+    let height = (fields.len() as u16 + 6).min(area.height.saturating_sub(2));
+    let popup_area = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup_area);
+    let block = Block::default()
+        .title(form.title())
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Green));
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    let hint_style = Style::default().fg(Color::DarkGray);
+    let mut lines: Vec<Line> = Vec::new();
+    for field in &fields {
+        let is_focused = *field == focused;
+        let marker = if is_focused { "▸ " } else { "  " };
+        let label_style = if is_focused {
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        let mut spans = vec![Span::styled(
+            format!("{marker}{:<13}", form.label(*field)),
+            label_style,
+        )];
+        let text = form.display(*field);
+        if SqlConnForm::is_choice(*field) {
+            let shown = if is_focused {
+                format!("‹ {text} ›")
+            } else {
+                text
+            };
+            spans.push(Span::styled(shown, Style::default().fg(Color::Cyan)));
+        } else {
+            let empty = text.is_empty();
+            // A value longer than the row shows its tail, where typing
+            // happens, instead of wrapping under the label.
+            let room = (inner.width as usize).saturating_sub(17).max(4);
+            let length = text.chars().count();
+            let text = if length > room {
+                let tail: String = text.chars().skip(length - (room - 1)).collect();
+                format!("…{tail}")
+            } else {
+                text
+            };
+            spans.push(Span::styled(text, Style::default().fg(Color::White)));
+            if is_focused {
+                spans.push(Span::styled("█", Style::default().fg(Color::Green)));
+            }
+            if empty {
+                spans.push(Span::styled(
+                    format!(" {}", form.placeholder(*field)),
+                    hint_style,
+                ));
+            }
+        }
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::from(""));
+
+    let (status, color) = if let Some(err) = &form.error {
+        (format!("✗ {err}"), Color::Red)
+    } else {
+        match &form.test {
+            Some(SqlFormTest::Running(_)) => (String::from("Probando conexion..."), Color::Yellow),
+            Some(SqlFormTest::Passed(message)) => {
+                (format!("✓ Conexion OK · {message}"), Color::Green)
+            }
+            Some(SqlFormTest::Failed(err)) => (format!("✗ {err}"), Color::Red),
+            None => (
+                String::from("Ctrl+T prueba la conexion sin guardar"),
+                Color::DarkGray,
+            ),
+        }
+    };
+    lines.push(Line::from(Span::styled(status, Style::default().fg(color))));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 fn render_sql_exit_popup(frame: &mut Frame) {
@@ -1315,8 +1483,13 @@ fn render_sql_tree(frame: &mut Frame, area: Rect, app: &App) {
                             == Some(environment.name.as_str());
                     let lock = if environment.secret { " 🔒" } else { "" };
                     let suffix = if active { "  (activo)" } else { "" };
+                    let access = if environment.read_only {
+                        "  [solo lectura]"
+                    } else {
+                        ""
+                    };
                     (
-                        format!("    env: {}{lock}{suffix}", environment.name),
+                        format!("    env: {}{lock}{access}{suffix}", environment.name),
                         Style::default().fg(Color::Magenta),
                     )
                 }
@@ -1332,32 +1505,60 @@ fn render_sql_tree(frame: &mut Frame, area: Rect, app: &App) {
                         .schema_in_flight
                         .as_ref()
                         .is_some_and(|(loading_ci, _)| *loading_ci == ci);
+                    let title = connection.tables_title();
                     let label = if loading {
-                        format!("    {marker} Tablas (cargando...)")
+                        format!("    {marker} {title} (cargando...)")
                     } else if let Some(err) = &connection.tables_error {
-                        format!("    {marker} Tablas (error: {err})")
-                    } else if let Some(tables) = &connection.tables {
-                        format!("    {marker} Tablas ({})", tables.len())
+                        format!("    {marker} {title} (error: {err})")
+                    } else if let Some(count) = connection.tables_count() {
+                        format!("    {marker} {title} ({count})")
                     } else {
-                        format!("    {marker} Tablas")
+                        format!("    {marker} {title}")
                     };
                     (label, Style::default().fg(Color::Yellow))
+                }
+                SqlRow::Schema(ci, ti) => {
+                    let connection = &app.sql.connections[ci];
+                    let tables = connection.tables.as_ref().unwrap();
+                    let schema = &tables[ti].schema;
+                    let count = tables[ti..]
+                        .iter()
+                        .take_while(|table| table.schema == *schema)
+                        .count();
+                    let marker = if connection.expanded_schemas.contains(schema) {
+                        "▾"
+                    } else {
+                        "▸"
+                    };
+                    (
+                        format!("      {marker} {schema} ({count})"),
+                        Style::default().fg(Color::Green),
+                    )
                 }
                 SqlRow::Table(ci, ti) => {
                     let table = &app.sql.connections[ci].tables.as_ref().unwrap()[ti];
                     let marker = if table.expanded { "▾" } else { "▸" };
+                    let indent = if table.schema.is_empty() { "" } else { "  " };
                     (
-                        format!("      {marker} {} ({})", table.name, table.columns.len()),
+                        format!(
+                            "      {indent}{marker} {} ({})",
+                            table.name,
+                            table.columns.len()
+                        ),
                         Style::default().fg(Color::White),
                     )
                 }
                 SqlRow::Column(ci, ti, coli) => {
-                    let column =
-                        &app.sql.connections[ci].tables.as_ref().unwrap()[ti].columns[coli];
+                    let table = &app.sql.connections[ci].tables.as_ref().unwrap()[ti];
+                    let column = &table.columns[coli];
+                    let indent = if table.schema.is_empty() { "" } else { "  " };
                     let pk = if column.primary_key { " 🔑" } else { "" };
                     let null = if column.nullable { "" } else { " NOT NULL" };
                     (
-                        format!("        {}: {}{pk}{null}", column.name, column.data_type),
+                        format!(
+                            "        {indent}{}: {}{pk}{null}",
+                            column.name, column.data_type
+                        ),
                         Style::default().fg(Color::DarkGray),
                     )
                 }
@@ -1376,7 +1577,268 @@ fn render_sql_tree(frame: &mut Frame, area: Rect, app: &App) {
         })
         .collect();
 
-    frame.render_widget(List::new(items), inner);
+    // The state only keeps the selected row in view on long table lists.
+    let mut state = ListState::default().with_selected(Some(app.sql.cursor));
+    frame.render_stateful_widget(List::new(items), inner, &mut state);
+}
+
+fn render_kp_studio(frame: &mut Frame, area: Rect, kp: &KpStudio, status: &str) {
+    // Same rules as the file browser: one panel when it is fullscreen or
+    // the terminal is narrow, otherwise both at the chosen proportion. The
+    // status goes on the detail, or on the tree when that is all there is.
+    if kp.fullscreen || frame.area().width <= 60 {
+        match kp.focus {
+            KpFocus::Tree => render_kp_tree(frame, area, kp, status),
+            KpFocus::Detail => render_kp_detail(frame, area, kp, status),
+        }
+    } else {
+        let body = split_body(frame.area().width, area, kp.split_level());
+        render_kp_tree(frame, body[0], kp, "");
+        render_kp_detail(frame, body[1], kp, status);
+    }
+
+    if kp.unlock.is_some() || kp.opening.is_some() {
+        render_kp_unlock_popup(frame, kp);
+    }
+}
+
+/// A panel of the KeePass studio. The footer is taken by the key hints, so
+/// the last status ("Clave copiada...", "Copiado: usuario") sits on the
+/// bottom edge of the panel that is given one.
+fn kp_block(title: String, focused: bool, status: &str) -> Block<'static> {
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(border_style(focused));
+    if status.is_empty() {
+        block
+    } else {
+        block.title_bottom(Span::styled(
+            format!(" {status} "),
+            Style::default().fg(Color::Yellow),
+        ))
+    }
+}
+
+fn render_kp_tree(frame: &mut Frame, area: Rect, kp: &KpStudio, status: &str) {
+    let title = if kp.filter.is_empty() {
+        format!(" KeePass · {} ", kp.file_name())
+    } else {
+        format!(" KeePass · buscar: {} ", kp.filter)
+    };
+    let block = kp_block(title, kp.focus == KpFocus::Tree, status);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let rows = kp.rows();
+    if rows.is_empty() {
+        let text = if !kp.is_unlocked() {
+            "Base bloqueada."
+        } else if kp.filter.is_empty() {
+            "La base no tiene entradas."
+        } else {
+            "Sin resultados."
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                text,
+                Style::default().fg(Color::DarkGray),
+            )))
+            .wrap(Wrap { trim: false }),
+            inner,
+        );
+        return;
+    }
+
+    let items: Vec<ListItem> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let indent = "  ".repeat(row.depth);
+            let (text, mut style) = match row.kind {
+                KpRowKind::Group { expanded, .. } => {
+                    let marker = if expanded { "▾" } else { "▸" };
+                    (
+                        format!("{indent}{marker} {}", row.label),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                }
+                KpRowKind::Entry { .. } => (
+                    format!("{indent}  {}", row.label),
+                    Style::default().fg(Color::White),
+                ),
+            };
+            let mut hint_style = Style::default().fg(Color::DarkGray);
+            if index == kp.cursor {
+                style = style.bg(Color::DarkGray);
+                hint_style = Style::default().fg(Color::Gray).bg(Color::DarkGray);
+            }
+            let mut spans = vec![Span::styled(text, style)];
+            if !row.hint.is_empty() {
+                spans.push(Span::styled(format!("  {}", row.hint), hint_style));
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+
+    // The state only keeps the selected row in view on long databases.
+    let mut state = ListState::default().with_selected(Some(kp.cursor));
+    frame.render_stateful_widget(List::new(items), inner, &mut state);
+}
+
+fn render_kp_detail(frame: &mut Frame, area: Rect, kp: &KpStudio, status: &str) {
+    let block = kp_block(
+        String::from(" Detalle "),
+        kp.focus == KpFocus::Detail,
+        status,
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    // The studio wraps and scrolls the rows itself: its cursor and its
+    // selection are counted in screen rows, so it has to know the size.
+    kp.set_detail_view(inner.width, inner.height);
+    let rows = kp.detail_rows();
+    let label_width = kp.detail_label_width();
+    let focused = kp.focus == KpFocus::Detail;
+    let selecting = kp.selecting();
+    let (cursor_row, cursor_column) = kp.detail_position();
+    let range = kp.selection_range();
+    let current_line = rows.get(cursor_row).map(|row| row.line);
+
+    let lines: Vec<Line> = rows
+        .iter()
+        .enumerate()
+        .skip(kp.detail_top())
+        .take(usize::from(inner.height))
+        .map(|(index, row)| {
+            let mut style = Style::default().fg(if row.secret {
+                Color::Yellow
+            } else {
+                Color::White
+            });
+            let mut label_style = Style::default().fg(Color::DarkGray);
+            // Outside selection mode the cursor is the whole line.
+            if focused && !selecting && Some(row.line) == current_line {
+                style = style.bg(Color::DarkGray);
+                label_style = Style::default().fg(Color::Gray).bg(Color::DarkGray);
+            }
+
+            let chars: Vec<char> = row.text.chars().collect();
+            let selected = match range {
+                Some((start, end)) if (start.0..=end.0).contains(&index) => {
+                    let from = if index == start.0 { start.1 } else { 0 };
+                    let to = if index == end.0 { end.1 } else { chars.len() };
+                    from.min(chars.len())..to.min(chars.len())
+                }
+                _ => 0..0,
+            };
+            let cursor = (focused && selecting && index == cursor_row).then_some(cursor_column);
+
+            let mut spans = vec![Span::styled(
+                format!("{:<label_width$}  ", row.label),
+                label_style,
+            )];
+            spans.extend(kp_value_spans(&chars, style, selected, cursor));
+            Line::from(spans)
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// A detail value as spans: the selected stretch highlighted and, in
+/// selection mode, the character under the cursor reversed. A cursor past
+/// the end of the text shows as a block.
+fn kp_value_spans(
+    chars: &[char],
+    style: Style,
+    selected: std::ops::Range<usize>,
+    cursor: Option<usize>,
+) -> Vec<Span<'static>> {
+    let selected_style = Style::default().fg(Color::Black).bg(Color::LightCyan);
+    let cursor_style = Style::default().fg(Color::Black).bg(Color::Green);
+    let style_at = |index: usize| {
+        if cursor == Some(index) {
+            cursor_style
+        } else if selected.contains(&index) {
+            selected_style
+        } else {
+            style
+        }
+    };
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut run = String::new();
+    let mut run_style = style;
+    for (index, c) in chars.iter().enumerate() {
+        let next = style_at(index);
+        if next != run_style && !run.is_empty() {
+            spans.push(Span::styled(std::mem::take(&mut run), run_style));
+        }
+        run_style = next;
+        run.push(*c);
+    }
+    if !run.is_empty() {
+        spans.push(Span::styled(run, run_style));
+    }
+    if cursor.is_some_and(|column| column >= chars.len()) {
+        spans.push(Span::styled(" ", cursor_style));
+    }
+    spans
+}
+
+/// The master-password prompt. Shows one dot per character typed, never the
+/// text, and turns into a spinner while the database is being decrypted.
+fn render_kp_unlock_popup(frame: &mut Frame, kp: &KpStudio) {
+    let area = frame.area();
+    let width = 64.min(area.width.saturating_sub(4)).max(20);
+    let height = 6.min(area.height.saturating_sub(2));
+    let popup_area = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup_area);
+    let block = Block::default()
+        .title(" KeePass ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Green));
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!("Clave maestra de {}", kp.file_name()),
+            Style::default().fg(Color::Gray),
+        )),
+        Line::from(""),
+    ];
+    if let Some(opening) = kp.opening.as_ref() {
+        let elapsed = opening.started.elapsed();
+        let spinner = SPINNER[(elapsed.as_millis() / 100) as usize % SPINNER.len()];
+        lines.push(Line::from(Span::styled(
+            format!("{spinner} Abriendo..."),
+            Style::default().fg(Color::Yellow),
+        )));
+    } else if let Some(unlock) = kp.unlock.as_ref() {
+        let dots = unlock
+            .typed_chars()
+            .min(usize::from(inner.width.saturating_sub(2)));
+        lines.push(Line::from(vec![
+            Span::styled("•".repeat(dots), Style::default().fg(Color::White)),
+            Span::styled("█", Style::default().fg(Color::Green)),
+        ]));
+        if let Some(error) = unlock.error.as_ref() {
+            lines.push(Line::from(Span::styled(
+                error.clone(),
+                Style::default().fg(Color::Red),
+            )));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 fn render_sql_query_field(frame: &mut Frame, area: Rect, app: &App) {
@@ -1387,6 +1849,9 @@ fn render_sql_query_field(frame: &mut Frame, area: Rect, app: &App) {
         .as_ref()
         .and_then(|path| app.sql.connections.iter().find(|c| &c.path == path))
     {
+        Some(connection) if app.sql_read_only() => {
+            format!(" Query · {} [solo lectura] ", connection.name)
+        }
         Some(connection) => format!(" Query · {} ", connection.name),
         None => String::from(" Query · (elegi una conexion en el arbol) "),
     };
@@ -1394,17 +1859,142 @@ fn render_sql_query_field(frame: &mut Frame, area: Rect, app: &App) {
         .title(title)
         .borders(Borders::ALL)
         .border_style(border_style(focused));
+    // The footer is taken by the key hints: what just happened goes here.
+    let block = if focused {
+        block.title_bottom(status_title(&app.status))
+    } else {
+        block
+    };
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let mut spans = vec![Span::styled(
-        app.sql.query_input.clone(),
-        Style::default().fg(Color::White),
-    )];
-    if focused {
-        spans.push(Span::styled("█", Style::default().fg(Color::Green)));
+    render_text_editor(frame, inner, &app.sql.query_input, focused);
+}
+
+/// The text with its line numbers and cursor, scrolled to keep the cursor
+/// in view.
+fn render_text_editor(frame: &mut Frame, inner: Rect, editor: &TextEditor, focused: bool) {
+    let gutter = editor.gutter();
+    let text_width = (inner.width as usize).saturating_sub(gutter).max(1);
+    editor.set_width(text_width);
+    let rows = editor.rows(text_width);
+    let (cursor_row, cursor_column) = editor.position(&rows);
+    let first = first_editor_row(cursor_row, inner.height);
+    let text_style = Style::default().fg(Color::White);
+    let lines: Vec<Line> = rows
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(inner.height as usize)
+        .map(|(index, (start, end))| {
+            // Tabs and carriage returns have no width of their own.
+            let text = editor.text()[*start..*end].replace(['\t', '\r'], " ");
+            let number = editor
+                .line_number(*start)
+                .map_or(String::new(), |number| number.to_string());
+            let number = Span::styled(
+                format!("{number:>width$} ", width = gutter - 1),
+                Style::default().fg(Color::DarkGray),
+            );
+            if !focused || index != cursor_row {
+                return Line::from(vec![number, Span::styled(text, text_style)]);
+            }
+            let mut chars = text.chars();
+            let before: String = chars.by_ref().take(cursor_column).collect();
+            let under = chars.next().unwrap_or(' ');
+            Line::from(vec![
+                number,
+                Span::styled(before, text_style),
+                Span::styled(
+                    under.to_string(),
+                    Style::default().fg(Color::Black).bg(Color::Green),
+                ),
+                Span::styled(chars.collect::<String>(), text_style),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// First row drawn of a text taller than its panel: the cursor stays in.
+fn first_editor_row(cursor_row: usize, height: u16) -> usize {
+    (cursor_row + 1).saturating_sub(height as usize)
+}
+
+/// The suggestions, right under the name being typed (`area` is the query
+/// panel; they are drawn over the results).
+fn render_sql_suggestions(frame: &mut Frame, area: Rect, app: &App) {
+    let editor = &app.sql.query_input;
+    if app.sql.focus != SqlFocus::Query || editor.suggestions.is_empty() {
+        return;
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), inner);
+    let inner_width = area.width.saturating_sub(2);
+    let inner_height = area.height.saturating_sub(2);
+    let gutter = editor.gutter();
+    let rows = editor.rows((inner_width as usize).saturating_sub(gutter).max(1));
+    let (row, column) = editor.position(&rows);
+    let row = row - first_editor_row(row, inner_height);
+
+    let label_width = editor
+        .suggestions
+        .iter()
+        .map(|s| s.label.chars().count())
+        .max()
+        .unwrap_or(0);
+    let items: Vec<ListItem> = editor
+        .suggestions
+        .iter()
+        .enumerate()
+        .map(|(index, suggestion)| {
+            let (mut label, mut detail) = (
+                Style::default().fg(Color::White),
+                Style::default().fg(Color::DarkGray),
+            );
+            if index == editor.selected {
+                label = label.bg(Color::DarkGray);
+                detail = Style::default().fg(Color::Gray).bg(Color::DarkGray);
+            }
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{:<label_width$}", suggestion.label), label),
+                Span::styled(format!("  {}", suggestion.detail), detail),
+            ]))
+        })
+        .collect();
+
+    let screen = frame.area();
+    let content = editor
+        .suggestions
+        .iter()
+        .map(|s| label_width + 2 + s.detail.chars().count())
+        .max()
+        .unwrap_or(0) as u16;
+    let width = (content + 2).min(area.width);
+    // Under the cursor, or over it when there is more room there.
+    let wanted = items.len().min(8) as u16 + 2;
+    let line = area.y + 1 + row as u16;
+    let below = screen.height.saturating_sub(line + 1);
+    let (y, height) = if below >= wanted || below >= line {
+        (line + 1, wanted.min(below))
+    } else {
+        let height = wanted.min(line);
+        (line - height, height)
+    };
+    if height < 3 {
+        return;
+    }
+    let x = (area.x + (gutter + column) as u16).saturating_sub(editor.typed_len() as u16);
+    let popup = Rect {
+        x: x.clamp(area.x, area.x + area.width - width),
+        y,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Green));
+    let mut state = ListState::default().with_selected(Some(editor.selected));
+    frame.render_stateful_widget(List::new(items).block(block), popup, &mut state);
 }
 
 fn render_sql_prompt_popup(frame: &mut Frame, app: &App) {
@@ -1416,7 +2006,6 @@ fn render_sql_prompt_popup(frame: &mut Frame, app: &App) {
         SqlPromptKind::ConfirmDeleteConnection { .. }
             | SqlPromptKind::ConfirmDeleteQuery { .. }
             | SqlPromptKind::ConfirmDeleteEnvironment { .. }
-            | SqlPromptKind::NewEnvironmentSecret { .. }
     );
     let area = frame.area();
     let width = 60.min(area.width.saturating_sub(4)).max(20);
@@ -1460,8 +2049,14 @@ fn render_sql_results(frame: &mut Frame, area: Rect, app: &App) {
     let focused = app.sql.focus == SqlFocus::Results;
     let block = Block::default()
         .title(" Resultado ")
+        .title_bottom(sql_result_position(app))
         .borders(Borders::ALL)
         .border_style(border_style(focused));
+    let block = if focused {
+        block.title_bottom(status_title(&app.status))
+    } else {
+        block
+    };
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1471,11 +2066,7 @@ fn render_sql_results(frame: &mut Frame, area: Rect, app: &App) {
         frame.render_widget(
             Paragraph::new(vec![
                 Line::from(Span::styled(
-                    format!(
-                        "{spinner} Ejecutando en {}… {}",
-                        in_flight.db_path,
-                        http::format_elapsed(elapsed)
-                    ),
+                    format!("{spinner} Ejecutando… {}", http::format_elapsed(elapsed)),
                     Style::default()
                         .fg(Color::Yellow)
                         .add_modifier(Modifier::BOLD),
@@ -1493,7 +2084,7 @@ fn render_sql_results(frame: &mut Frame, area: Rect, app: &App) {
     let Some(result) = app.sql.result.as_ref() else {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "Indica un archivo sqlite, escribi una consulta y Enter para ejecutarla.",
+                "Elegi una conexion, escribi una consulta y F5 para ejecutarla.",
                 Style::default().fg(Color::DarkGray),
             ))),
             inner,
@@ -1502,14 +2093,12 @@ fn render_sql_results(frame: &mut Frame, area: Rect, app: &App) {
     };
 
     if let Some(error) = result.error.as_ref() {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                error.clone(),
-                Style::default().fg(Color::Red),
-            )))
-            .wrap(Wrap { trim: false }),
-            inner,
-        );
+        let style = Style::default().fg(Color::Red);
+        let lines: Vec<Line> = error
+            .lines()
+            .map(|line| Line::from(Span::styled(line.to_string(), style)))
+            .collect();
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
         return;
     }
 
@@ -1527,15 +2116,44 @@ fn render_sql_results(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    render_sql_table(frame, inner, result, app.sql.row_offset, app.sql.col_offset);
+    render_sql_table(frame, inner, result, &app.sql.grid, focused);
+}
+
+/// One line for the bottom edge of a panel. Empty draws nothing.
+fn status_title(status: &str) -> Line<'static> {
+    if status.is_empty() {
+        return Line::default();
+    }
+    let text = status.split_whitespace().collect::<Vec<_>>().join(" ");
+    Line::from(Span::styled(
+        format!(" {text} "),
+        Style::default().fg(Color::Yellow),
+    ))
+}
+
+/// Where the cursor is, for the bottom edge of the result.
+fn sql_result_position(app: &App) -> Line<'static> {
+    let grid = &app.sql.grid;
+    let Some(result) = app.sql.result.as_ref().filter(|r| !r.rows.is_empty()) else {
+        return Line::default();
+    };
+    let text = if grid.is_selecting() {
+        let (rows, cols) = grid.range(result);
+        format!(" {} x {} seleccionadas ", rows.count(), cols.count())
+    } else {
+        let last = result.offset + result.rows.len();
+        let more = if result.has_more { "+" } else { "" };
+        format!(" fila {} de {last}{more} ", result.offset + grid.row + 1)
+    };
+    Line::from(Span::styled(text, Style::default().fg(Color::Gray))).right_aligned()
 }
 
 fn render_sql_table(
     frame: &mut Frame,
     area: Rect,
     result: &QueryResult,
-    row_offset: usize,
-    col_offset: usize,
+    grid: &ResultGrid,
+    focused: bool,
 ) {
     if result.columns.is_empty() {
         frame.render_widget(
@@ -1548,45 +2166,171 @@ fn render_sql_table(
         return;
     }
 
-    const COL_WIDTH: usize = 18;
-    let visible_cols = (area.width as usize / COL_WIDTH)
-        .max(1)
-        .min(result.columns.len());
-    let col_start = col_offset.min(result.columns.len() - visible_cols);
-    let col_end = col_start + visible_cols;
-
-    let cell = |text: &str, style: Style| -> Span<'static> {
-        Span::styled(
-            format!(
-                "{:<width$}",
-                truncate(text, COL_WIDTH - 1),
-                width = COL_WIDTH
-            ),
-            style,
-        )
+    const GAP: usize = 2;
+    let widths = ResultGrid::widths(result);
+    let height = area.height.saturating_sub(1) as usize;
+    let width = area.width as usize;
+    let (top, left) = grid.scroll_to(&widths, GAP, height, width);
+    // Whatever does not fit is cut at the edge.
+    let mut used = 0;
+    let right = left
+        + widths[left..]
+            .iter()
+            .take_while(|column| {
+                let fits = used < width;
+                used += *column + GAP;
+                fits
+            })
+            .count();
+    let cell = |text: &str, column: usize, style: Style, gap: Style| -> [Span<'static>; 2] {
+        // Line breaks and tabs inside a value would break the table.
+        let text = text.replace(|c: char| c.is_control(), " ");
+        let size = widths[column];
+        [
+            Span::styled(format!("{:<size$}", truncate(&text, size)), style),
+            Span::styled(" ".repeat(GAP), gap),
+        ]
     };
 
     let header_style = Style::default()
         .fg(Color::Cyan)
         .add_modifier(Modifier::BOLD);
     let mut lines = vec![Line::from(
-        result.columns[col_start..col_end]
-            .iter()
-            .map(|name| cell(name, header_style))
+        (left..right)
+            .flat_map(|column| {
+                cell(
+                    &result.columns[column],
+                    column,
+                    header_style,
+                    Style::default(),
+                )
+            })
             .collect::<Vec<_>>(),
     )];
 
-    let visible_rows = area.height.saturating_sub(1) as usize;
-    for row in result.rows.iter().skip(row_offset).take(visible_rows) {
-        lines.push(Line::from(
-            row[col_start..col_end]
-                .iter()
-                .map(|value| cell(value, Style::default().fg(Color::White)))
-                .collect::<Vec<_>>(),
-        ));
+    let (rows, cols) = grid.range(result);
+    let selected_style = Style::default().fg(Color::White).bg(Color::Blue);
+    let cursor_style = Style::default().fg(Color::Black).bg(Color::Green);
+    for (index, row) in result.rows.iter().enumerate().skip(top).take(height) {
+        let in_selection =
+            |column: usize| grid.is_selecting() && rows.contains(&index) && cols.contains(&column);
+        let spans = (left..right).flat_map(|column| {
+            let style = if focused && index == grid.row && column == grid.col {
+                cursor_style
+            } else if in_selection(column) {
+                selected_style
+            } else {
+                Style::default().fg(Color::White)
+            };
+            // The gap joins neighbours of the same selection.
+            let gap = if in_selection(column) && in_selection(column + 1) {
+                selected_style
+            } else {
+                Style::default()
+            };
+            cell(&row[column], column, style, gap)
+        });
+        lines.push(Line::from(spans.collect::<Vec<_>>()));
     }
 
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_notes(frame: &mut Frame, area: Rect, notes: &Notes) {
+    if let Some(list) = &notes.list {
+        render_note_list(frame, area, list, &notes.message);
+        return;
+    }
+    let title = if notes.is_new() {
+        String::from(" Nota nueva ")
+    } else {
+        format!(" Nota · {} ", truncate(notes.title(), 50))
+    };
+    let state = if notes.is_new() {
+        ""
+    } else if notes.is_dirty() {
+        " sin guardar "
+    } else {
+        " guardada "
+    };
+    let block = Block::default()
+        .title(title)
+        .title(Line::from(state).right_aligned())
+        .title_bottom(status_title(&notes.message))
+        .borders(Borders::ALL)
+        .border_style(border_style(true));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    render_text_editor(frame, inner, &notes.editor, true);
+}
+
+fn render_note_list(frame: &mut Frame, area: Rect, list: &NoteList, message: &str) {
+    let panels = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(45), Constraint::Min(20)])
+        .split(area);
+    let matches = list.matches();
+
+    let title = Line::from(vec![
+        Span::raw(" Buscar: "),
+        Span::styled(list.filter.clone(), Style::default().fg(Color::White)),
+        Span::styled("█ ", Style::default().fg(Color::Green)),
+    ]);
+    let block = Block::default()
+        .title(title)
+        .title_bottom(status_title(message))
+        .borders(Borders::ALL)
+        .border_style(border_style(true));
+    let items: Vec<ListItem> = matches
+        .iter()
+        .enumerate()
+        .map(|(index, note)| {
+            let when = chrono::DateTime::<chrono::Local>::from(note.modified);
+            let selected = index == list.cursor;
+            let background = if selected {
+                Style::default().bg(Color::DarkGray)
+            } else {
+                Style::default()
+            };
+            let date = if selected {
+                Color::Gray
+            } else {
+                Color::DarkGray
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!("{}  ", when.format("%d/%m/%y %H:%M")),
+                    background.fg(date),
+                ),
+                Span::styled(note.title().to_string(), background.fg(Color::White)),
+            ]))
+        })
+        .collect();
+    if items.is_empty() {
+        let text = if list.filter.is_empty() {
+            "Todavia no hay notas."
+        } else {
+            "Sin resultados."
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(text, Style::default().fg(Color::DarkGray))).block(block),
+            panels[0],
+        );
+    } else {
+        let mut state = ListState::default().with_selected(Some(list.cursor));
+        frame.render_stateful_widget(List::new(items).block(block), panels[0], &mut state);
+    }
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style(false));
+    let text = matches
+        .get(list.cursor)
+        .map_or(String::new(), |note| note.text.replace(['\t', '\r'], " "));
+    frame.render_widget(
+        Paragraph::new(text).wrap(Wrap { trim: false }).block(block),
+        panels[1],
+    );
 }
 
 fn truncate(text: &str, max: usize) -> String {

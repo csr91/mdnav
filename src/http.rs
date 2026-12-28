@@ -1519,6 +1519,7 @@ pub fn request_preview(
         links: Vec::new(),
         mermaid_blocks: 0,
         mermaid_diagrams: Vec::new(),
+        binary: false,
     }
 }
 
@@ -1535,6 +1536,7 @@ pub fn error_preview(error: &str) -> PreviewDocument {
         links: Vec::new(),
         mermaid_blocks: 0,
         mermaid_diagrams: Vec::new(),
+        binary: false,
     }
 }
 

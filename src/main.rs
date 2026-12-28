@@ -1,14 +1,21 @@
 mod app;
+mod clipboard;
 mod config;
 mod docs;
 mod http;
+mod keepass_studio;
 mod markdown;
+mod notes;
 mod postman;
 mod share;
 mod sql;
+mod sql_editor;
+mod sql_form;
+mod sql_grid;
 mod sql_studio;
 mod strings;
 mod studio;
+mod text_editor;
 mod ui;
 
 use std::{
@@ -21,7 +28,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use crossterm::{
-    event::{self, poll, Event},
+    event::{self, poll, DisableBracketedPaste, EnableBracketedPaste, Event},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -237,7 +244,8 @@ fn run_share(
         ttl_seconds,
     )?;
 
-    let copied = app::copy_to_clipboard(&url).unwrap_or(false);
+    let copied = clipboard::set(&url, false);
+    clipboard::release();
     if open {
         app::open_url_in_browser(&url)?;
     }
@@ -257,6 +265,7 @@ fn install_panic_hook() {
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
         let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
         let _ = execute!(io::stdout(), LeaveAlternateScreen);
         original_hook(panic_info);
     }));
@@ -266,12 +275,15 @@ fn setup_terminal() -> Result<Terminal<CrosstermBackend<io::Stdout>>> {
     enable_raw_mode().context("No se pudo activar raw mode")?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen).context("No se pudo entrar en alternate screen")?;
+    // Tells pasting from typing. Not every terminal can: that is fine.
+    let _ = execute!(stdout, EnableBracketedPaste);
     let backend = CrosstermBackend::new(stdout);
     Terminal::new(backend).context("No se pudo inicializar la terminal")
 }
 
 fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
     disable_raw_mode().context("No se pudo desactivar raw mode")?;
+    let _ = execute!(terminal.backend_mut(), DisableBracketedPaste);
     execute!(terminal.backend_mut(), LeaveAlternateScreen)
         .context("No se pudo salir de alternate screen")?;
     terminal
@@ -299,11 +311,13 @@ fn run(
     while app.running {
         app.poll_http();
         app.poll_sql();
+        app.poll_kp();
+        app.notes.poll();
         terminal.draw(|frame| ui::render(frame, &app))?;
 
         // Tick faster while a request is on the wire so the spinner moves and
         // the response shows up as soon as it lands.
-        let tick = if app.http_busy() || app.sql_busy() {
+        let tick = if app.http_busy() || app.sql_busy() || app.kp_busy() || app.notes.busy() {
             Duration::from_millis(100)
         } else {
             Duration::from_millis(500)
@@ -312,16 +326,23 @@ fn run(
         // A failing action (permission denied, file vanished, ...) must never
         // tear down the TUI: surface it as an on-screen alert and keep going.
         if poll(tick)? {
-            if let Event::Key(key_event) = event::read()? {
-                if let Err(err) = app.handle_key(key_event) {
-                    app.show_alert(format!("{err:#}"));
-                }
+            let handled = match event::read()? {
+                Event::Key(key_event) => app.handle_key(key_event),
+                Event::Paste(text) => app.handle_paste(&text),
+                _ => Ok(()),
+            };
+            if let Err(err) = handled {
+                app.show_alert(format!("{err:#}"));
             }
         } else if let Err(err) = app.check_external_changes() {
             app.show_alert(format!("{err:#}"));
         }
     }
 
+    // Nothing can clear the clipboard once mdnav is gone, so a password
+    // still waiting there is removed on the way out.
+    app.kp.shutdown();
+    clipboard::release();
     Ok(app)
 }
 

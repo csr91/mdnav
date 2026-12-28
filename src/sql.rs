@@ -35,7 +35,7 @@ use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, Once};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result as AnyResult};
 use mysql::prelude::Queryable;
@@ -151,6 +151,8 @@ pub struct ColumnInfo {
 /// A table and its columns, as listed by `spawn_schema`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TableInfo {
+    /// Only postgres groups its tables by schema; empty for the others.
+    pub schema: String,
     pub name: String,
     pub columns: Vec<ColumnInfo>,
 }
@@ -276,6 +278,22 @@ fn sqlite_value_to_string(value: ValueRef) -> String {
     }
 }
 
+/// What the server said. The driver's own text for it is just "db error".
+fn postgres_error(err: &postgres::Error) -> String {
+    let Some(db) = err.as_db_error() else {
+        return err.to_string();
+    };
+    let mut text = format!("{}: {}", db.severity(), db.message());
+    if let Some(postgres::error::ErrorPosition::Original(at)) = db.position() {
+        text.push_str(&format!(" (caracter {at})"));
+    }
+    for more in [db.detail(), db.hint()].into_iter().flatten() {
+        text.push('\n');
+        text.push_str(more);
+    }
+    text
+}
+
 fn run_postgres(
     client: &mut postgres::Client,
     sql: &str,
@@ -284,7 +302,7 @@ fn run_postgres(
 ) -> QueryResult {
     let stmt = match client.prepare(sql) {
         Ok(stmt) => stmt,
-        Err(err) => return QueryResult::failed(err.to_string(), started.elapsed()),
+        Err(err) => return QueryResult::failed(postgres_error(&err), started.elapsed()),
     };
 
     if stmt.columns().is_empty() {
@@ -294,7 +312,7 @@ fn run_postgres(
                 elapsed: started.elapsed(),
                 ..QueryResult::default()
             },
-            Err(err) => QueryResult::failed(err.to_string(), started.elapsed()),
+            Err(err) => QueryResult::failed(postgres_error(&err), started.elapsed()),
         };
     }
 
@@ -307,13 +325,13 @@ fn run_postgres(
 
     let mut cursor = match client.query_raw(&stmt, Vec::<i32>::new()) {
         Ok(rows) => rows,
-        Err(err) => return QueryResult::failed(err.to_string(), started.elapsed()),
+        Err(err) => return QueryResult::failed(postgres_error(&err), started.elapsed()),
     };
 
     for _ in 0..offset {
         match cursor.next() {
             Ok(Some(_)) => {}
-            Err(err) => return QueryResult::failed(err.to_string(), started.elapsed()),
+            Err(err) => return QueryResult::failed(postgres_error(&err), started.elapsed()),
             Ok(None) => {
                 return QueryResult {
                     columns,
@@ -334,7 +352,7 @@ fn run_postgres(
                     .collect();
                 rows.push(values);
             }
-            Err(err) => return QueryResult::failed(err.to_string(), started.elapsed()),
+            Err(err) => return QueryResult::failed(postgres_error(&err), started.elapsed()),
             Ok(None) => {
                 return QueryResult {
                     columns,
@@ -520,37 +538,43 @@ fn sqlite_schema(conn: &Connection) -> Result<Vec<TableInfo>, String> {
             })
             .and_then(Iterator::collect::<Result<Vec<_>, _>>)
             .map_err(|err| err.to_string())?;
-        tables.push(TableInfo { name, columns });
+        tables.push(TableInfo {
+            schema: String::new(),
+            name,
+            columns,
+        });
     }
     Ok(tables)
 }
 
+/// Every table and view of every schema the user can read. Goes to
+/// `pg_catalog` instead of `information_schema`, whose constraint views get
+/// slow on a server with many schemas.
 fn postgres_schema(client: &mut postgres::Client) -> Result<Vec<TableInfo>, String> {
     let sql = "
-        SELECT c.table_name, c.column_name, c.data_type, c.is_nullable,
-               COALESCE(pk.is_pk, false) AS is_primary_key
-        FROM information_schema.columns c
-        LEFT JOIN (
-            SELECT tc.table_name, kcu.column_name, true AS is_pk
-            FROM information_schema.table_constraints tc
-            JOIN information_schema.key_column_usage kcu
-              ON tc.constraint_name = kcu.constraint_name
-             AND tc.table_schema = kcu.table_schema
-            WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = 'public'
-        ) pk ON pk.table_name = c.table_name AND pk.column_name = c.column_name
-        WHERE c.table_schema = 'public'
-        ORDER BY c.table_name, c.ordinal_position";
-    let rows = client.query(sql, &[]).map_err(|err| err.to_string())?;
+        SELECT n.nspname::text, c.relname::text, a.attname::text,
+               format_type(a.atttypid, a.atttypmod), NOT a.attnotnull,
+               COALESCE(a.attnum = ANY (pk.conkey), false)
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_catalog.pg_attribute a
+          ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+        LEFT JOIN pg_catalog.pg_constraint pk
+          ON pk.conrelid = c.oid AND pk.contype = 'p'
+        WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+          AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+          AND has_schema_privilege(n.oid, 'USAGE')
+          AND has_any_column_privilege(c.oid, 'SELECT')
+        ORDER BY n.nspname, c.relname, a.attnum";
+    let rows = client.query(sql, &[]).map_err(|err| postgres_error(&err))?;
     Ok(group_columns_into_tables(rows.into_iter().map(|row| {
-        let table_name: String = row.get(0);
-        let is_nullable: String = row.get(3);
         let column = ColumnInfo {
-            name: row.get(1),
-            data_type: row.get(2),
-            nullable: is_nullable == "YES",
-            primary_key: row.get(4),
+            name: row.get(2),
+            data_type: row.get(3),
+            nullable: row.get(4),
+            primary_key: row.get(5),
         };
-        (table_name, column)
+        (row.get(0), row.get(1), column)
     })))
 }
 
@@ -565,6 +589,7 @@ fn mysql_schema(conn: &mut mysql::Conn) -> Result<Vec<TableInfo>, String> {
     Ok(group_columns_into_tables(rows.into_iter().map(
         |(table, column, data_type, is_nullable, key)| {
             (
+                String::new(),
                 table,
                 ColumnInfo {
                     name: column,
@@ -577,14 +602,20 @@ fn mysql_schema(conn: &mut mysql::Conn) -> Result<Vec<TableInfo>, String> {
     )))
 }
 
-/// Groups a column stream already ordered by table name into `TableInfo`s,
-/// shared by the postgres and mysql introspection queries.
-fn group_columns_into_tables(rows: impl Iterator<Item = (String, ColumnInfo)>) -> Vec<TableInfo> {
+/// Groups a `(schema, table, column)` stream already ordered by schema and
+/// table into `TableInfo`s, shared by the postgres and mysql introspection
+/// queries.
+fn group_columns_into_tables(
+    rows: impl Iterator<Item = (String, String, ColumnInfo)>,
+) -> Vec<TableInfo> {
     let mut tables: Vec<TableInfo> = Vec::new();
-    for (table_name, column) in rows {
+    for (schema, table_name, column) in rows {
         match tables.last_mut() {
-            Some(last) if last.name == table_name => last.columns.push(column),
+            Some(last) if last.schema == schema && last.name == table_name => {
+                last.columns.push(column);
+            }
             _ => tables.push(TableInfo {
+                schema,
                 name: table_name,
                 columns: vec![column],
             }),
@@ -621,7 +652,7 @@ pub fn spawn_schema(engine: Engine, conn_string: String) -> SchemaInFlight {
             Engine::Postgres => postgres_tls(&conn_string)
                 .and_then(|(dsn, _insecure, tls)| {
                     postgres::Client::connect(&dsn, tls)
-                        .map_err(|err| format!("No se pudo conectar: {err}"))
+                        .map_err(|err| format!("No se pudo conectar: {}", error_chain(&err)))
                 })
                 .and_then(|mut client| postgres_schema(&mut client)),
             Engine::Mysql => mysql_connect(&conn_string)
@@ -631,6 +662,128 @@ pub fn spawn_schema(engine: Engine, conn_string: String) -> SchemaInFlight {
         let _ = sender.send(result);
     });
     SchemaInFlight { receiver }
+}
+
+/// How long a "probar conexion" attempt waits for the server before giving
+/// up. Queries have no such limit (they can be cancelled); a test against a
+/// mistyped host should fail fast instead of hanging on the TCP timeout.
+const TEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// One connection test running on a worker thread: connect, ask the server
+/// for its version, disconnect. `Ok` carries a short line to show the user.
+pub struct TestInFlight {
+    receiver: Receiver<Result<String, String>>,
+}
+
+impl TestInFlight {
+    pub fn try_finish(&self) -> Option<Result<String, String>> {
+        match self.receiver.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(String::from(
+                "El worker de prueba termino sin resultado",
+            ))),
+        }
+    }
+}
+
+pub fn spawn_test(engine: Engine, conn_string: String) -> TestInFlight {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = sender.send(test_connection(engine, &conn_string));
+    });
+    TestInFlight { receiver }
+}
+
+/// Opens a connection the same way a query would (same TLS rules), but with
+/// a connect timeout, and reports the server version. Never creates a
+/// sqlite file: a path that does not exist yet is reported, not created.
+pub fn test_connection(engine: Engine, conn_string: &str) -> Result<String, String> {
+    match engine {
+        Engine::Sqlite => {
+            if !Path::new(conn_string).exists() {
+                return Ok(String::from(
+                    "El archivo no existe todavia: se crea con la primera consulta",
+                ));
+            }
+            let conn = Connection::open_with_flags(
+                conn_string,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .map_err(|err| format!("No se pudo abrir {conn_string}: {err}"))?;
+            // Reading the catalog is what actually proves the file is a
+            // sqlite database: opening alone succeeds on any readable file.
+            conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(|err| format!("No es una base sqlite valida: {err}"))?;
+            let version: String = conn
+                .query_row("SELECT sqlite_version()", [], |row| row.get(0))
+                .map_err(|err| err.to_string())?;
+            Ok(format!("SQLite {version}"))
+        }
+        Engine::Postgres => {
+            let (dsn, _insecure, tls) = postgres_tls(conn_string)?;
+            let mut config: postgres::Config = dsn
+                .parse()
+                .map_err(|err: postgres::Error| format!("Connection string invalido: {err}"))?;
+            config.connect_timeout(TEST_CONNECT_TIMEOUT);
+            let mut client = config
+                .connect(tls)
+                .map_err(|err| format!("No se pudo conectar: {}", error_chain(&err)))?;
+            let row = client
+                .query_one("SELECT version()", &[])
+                .map_err(|err| err.to_string())?;
+            let version: String = row.get(0);
+            Ok(short_version(&version))
+        }
+        Engine::Mysql => {
+            let (clean, insecure) = extract_tls_insecure_flag(conn_string);
+            let opts = mysql::Opts::from_url(&clean)
+                .map_err(|err| format!("Connection string invalido: {err}"))?;
+            let plain =
+                mysql::OptsBuilder::from_opts(opts).tcp_connect_timeout(Some(TEST_CONNECT_TIMEOUT));
+            let ssl_opts = mysql::SslOpts::default().with_danger_accept_invalid_certs(insecure);
+            let mut conn = match mysql::Conn::new(plain.clone().ssl_opts(ssl_opts)) {
+                Ok(conn) => conn,
+                Err(mysql::Error::DriverError(mysql::DriverError::TlsNotSupported)) => {
+                    mysql::Conn::new(plain).map_err(|err| format!("No se pudo conectar: {err}"))?
+                }
+                Err(err) => return Err(format!("No se pudo conectar: {err}")),
+            };
+            let version: Option<String> = conn
+                .query_first("SELECT VERSION()")
+                .map_err(|err| err.to_string())?;
+            Ok(format!("MySQL {}", version.unwrap_or_default()))
+        }
+    }
+}
+
+/// An error with its causes appended. The postgres driver's own message
+/// for a failed connect is just "error connecting to server"; the reason
+/// (refused, timed out, bad password, unknown host) is in the source chain.
+fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut text = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !text.contains(&cause_text) {
+            text.push_str(": ");
+            text.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    text
+}
+
+/// `SELECT version()` on postgres returns a full build line ("PostgreSQL
+/// 16.2 on x86_64-pc-linux-gnu, compiled by gcc..."); keep the first two
+/// words, which is all a one-line status has room for.
+fn short_version(full: &str) -> String {
+    full.split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Pulls a `sslinsecure=true` flag out of a connection string before handing
@@ -820,7 +973,6 @@ impl Canceler {
 /// `http::InFlight`, plus `cancel`, which HTTP never needed since a stuck
 /// request is far rarer than a slow query.
 pub struct InFlight {
-    pub db_path: String,
     pub started: Instant,
     receiver: Receiver<QueryResult>,
     canceler: Arc<Mutex<Option<Canceler>>>,
@@ -849,15 +1001,63 @@ impl InFlight {
     }
 }
 
-pub fn spawn_query(engine: Engine, conn_string: String, sql: String, offset: usize) -> InFlight {
+fn open_sqlite(path: &str, read_only: bool) -> rusqlite::Result<Connection> {
+    if read_only {
+        Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    } else {
+        Connection::open(path)
+    }
+}
+
+/// Makes everything that runs on this connection from now on read-only. The
+/// server enforces it: nothing here tries to understand the query.
+fn postgres_read_only(client: &mut postgres::Client) -> Result<(), String> {
+    // An open transaction rather than a session setting: it also holds
+    // behind a pooler, and it is rolled back when the connection closes.
+    client
+        .batch_execute("BEGIN TRANSACTION READ ONLY")
+        .map_err(|err| format!("No se pudo activar solo lectura: {}", postgres_error(&err)))
+}
+
+fn mysql_read_only(conn: &mut mysql::Conn) -> Result<(), String> {
+    // The session setting still holds if the query ends the transaction.
+    conn.query_drop("SET SESSION TRANSACTION READ ONLY")
+        .and_then(|()| conn.query_drop("START TRANSACTION READ ONLY"))
+        .map_err(|err| format!("No se pudo activar solo lectura: {err}"))
+}
+
+/// The engines word it differently; say where the limit comes from.
+fn explain_read_only(mut result: QueryResult) -> QueryResult {
+    if let Some(error) = result.error.as_mut() {
+        let lower = error.to_lowercase();
+        if ["read-only", "read only", "readonly"]
+            .iter()
+            .any(|words| lower.contains(words))
+        {
+            error.push_str(
+                "\n\nEsta conexion esta en solo lectura. Se cambia con e sobre el entorno.",
+            );
+        }
+    }
+    result
+}
+
+/// `read_only` has the engine reject any statement that would change
+/// something; if that cannot be set up, the query does not run at all.
+pub fn spawn_query(
+    engine: Engine,
+    worker_conn_string: String,
+    sql: String,
+    offset: usize,
+    read_only: bool,
+) -> InFlight {
     let (sender, receiver) = mpsc::channel();
     let canceler: Arc<Mutex<Option<Canceler>>> = Arc::new(Mutex::new(None));
     let canceler_for_worker = Arc::clone(&canceler);
-    let worker_conn_string = conn_string.clone();
     thread::spawn(move || {
         let started = Instant::now();
         let result = match engine {
-            Engine::Sqlite => match Connection::open(&worker_conn_string) {
+            Engine::Sqlite => match open_sqlite(&worker_conn_string, read_only) {
                 Ok(conn) => {
                     *canceler_for_worker.lock().unwrap() =
                         Some(Canceler::Sqlite(conn.get_interrupt_handle()));
@@ -875,10 +1075,18 @@ pub fn spawn_query(engine: Engine, conn_string: String, sql: String, offset: usi
                             token: client.cancel_token(),
                             insecure,
                         });
-                        run_postgres(&mut client, &sql, started, offset)
+                        let ready = if read_only {
+                            postgres_read_only(&mut client)
+                        } else {
+                            Ok(())
+                        };
+                        match ready {
+                            Ok(()) => run_postgres(&mut client, &sql, started, offset),
+                            Err(err) => QueryResult::failed(err, started.elapsed()),
+                        }
                     }
                     Err(err) => QueryResult::failed(
-                        format!("No se pudo conectar: {err}"),
+                        format!("No se pudo conectar: {}", error_chain(&err)),
                         started.elapsed(),
                     ),
                 },
@@ -892,17 +1100,29 @@ pub fn spawn_query(engine: Engine, conn_string: String, sql: String, offset: usi
                             connection_id: id,
                         });
                     }
-                    run_mysql(&mut conn, &sql, started, offset)
+                    let ready = if read_only {
+                        mysql_read_only(&mut conn)
+                    } else {
+                        Ok(())
+                    };
+                    match ready {
+                        Ok(()) => run_mysql(&mut conn, &sql, started, offset),
+                        Err(err) => QueryResult::failed(err, started.elapsed()),
+                    }
                 }
                 Err(err) => {
                     QueryResult::failed(format!("No se pudo conectar: {err}"), started.elapsed())
                 }
             },
         };
+        let result = if read_only {
+            explain_read_only(result)
+        } else {
+            result
+        };
         let _ = sender.send(result);
     });
     InFlight {
-        db_path: conn_string,
         started: Instant::now(),
         receiver,
         canceler,
@@ -912,7 +1132,6 @@ pub fn spawn_query(engine: Engine, conn_string: String, sql: String, offset: usi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn memory_conn() -> Connection {
         Connection::open_in_memory().expect("in-memory sqlite")
@@ -1043,6 +1262,7 @@ mod tests {
                  )",
             ),
             0,
+            false,
         );
         thread::sleep(Duration::from_millis(50));
         in_flight.cancel();
@@ -1075,6 +1295,135 @@ mod tests {
         assert_eq!(Engine::from_stored("mysql"), Engine::Mysql);
     }
 
+    fn run(engine: Engine, dsn: &str, sql: &str, read_only: bool) -> QueryResult {
+        let query = spawn_query(engine, dsn.to_string(), sql.to_string(), 0, read_only);
+        loop {
+            if let Some(result) = query.try_finish() {
+                return result;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Every statement fails in read-only mode and leaves the table alone.
+    fn assert_read_only(engine: Engine, dsn: &str, extra: &[&str]) {
+        for sql in [
+            "DROP TABLE IF EXISTS mdnav_ro",
+            "CREATE TABLE mdnav_ro (n int)",
+            "INSERT INTO mdnav_ro VALUES (1), (2)",
+        ] {
+            assert_eq!(run(engine, dsn, sql, false).error, None, "{sql}");
+        }
+        let common = [
+            "DELETE FROM mdnav_ro",
+            "UPDATE mdnav_ro SET n = 9",
+            "INSERT INTO mdnav_ro VALUES (3)",
+            "DROP TABLE mdnav_ro",
+            "ALTER TABLE mdnav_ro ADD COLUMN m int",
+            "CREATE TABLE mdnav_ro2 (n int)",
+        ];
+        for sql in common.iter().chain(extra) {
+            let error = run(engine, dsn, sql, true).error;
+            assert!(
+                error.as_ref().is_some_and(|e| e.contains("solo lectura")),
+                "{sql}: {error:?}"
+            );
+        }
+        let left = run(engine, dsn, "SELECT n FROM mdnav_ro ORDER BY n", true);
+        assert_eq!(left.rows, [["1"], ["2"]]);
+        assert_eq!(run(engine, dsn, "DROP TABLE mdnav_ro", false).error, None);
+    }
+
+    #[test]
+    fn sqlite_read_only_rejects_every_change() {
+        let path = std::env::temp_dir().join(format!("mdnav-ro-{}.sqlite", std::process::id()));
+        let dsn = path.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&path);
+        // A missing file is an error, not an empty database.
+        assert!(run(Engine::Sqlite, &dsn, "SELECT 1", true).error.is_some());
+        assert!(!path.exists());
+        assert_read_only(Engine::Sqlite, &dsn, &[]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_read_only_rejects_every_change() {
+        let dsn = std::env::var("MDNAV_TEST_POSTGRES").unwrap();
+        assert_read_only(
+            Engine::Postgres,
+            &dsn,
+            &[
+                "TRUNCATE mdnav_ro",
+                "WITH gone AS (DELETE FROM mdnav_ro RETURNING n) SELECT * FROM gone",
+                "EXPLAIN ANALYZE DELETE FROM mdnav_ro",
+                "DO $$ BEGIN DELETE FROM mdnav_ro; END $$",
+            ],
+        );
+        let typo = run(Engine::Postgres, &dsn, "SELECT * FROM no_existe", false);
+        assert!(typo.error.unwrap().contains("\"no_existe\" does not exist"));
+    }
+
+    /// `MDNAV_TEST_MYSQL=mysql://... cargo test -- --ignored mysql`
+    #[test]
+    #[ignore]
+    fn mysql_read_only_rejects_every_change() {
+        let dsn = std::env::var("MDNAV_TEST_MYSQL").unwrap();
+        assert_read_only(Engine::Mysql, &dsn, &["TRUNCATE mdnav_ro"]);
+        // Only the first statement's outcome is reported: look at the data.
+        for sql in [
+            "CREATE TABLE mdnav_ro3 (n int)",
+            "INSERT INTO mdnav_ro3 VALUES (1)",
+        ] {
+            assert_eq!(run(Engine::Mysql, &dsn, sql, false).error, None);
+        }
+        run(Engine::Mysql, &dsn, "COMMIT; DELETE FROM mdnav_ro3", true);
+        let left = run(Engine::Mysql, &dsn, "SELECT n FROM mdnav_ro3", true);
+        assert_eq!(left.rows, [["1"]]);
+        run(Engine::Mysql, &dsn, "DROP TABLE mdnav_ro3", false);
+    }
+
+    /// Needs a throwaway server:
+    /// `MDNAV_TEST_POSTGRES=postgres://... cargo test -- --ignored postgres`
+    #[test]
+    #[ignore]
+    fn postgres_schema_lists_every_readable_schema() {
+        let dsn = std::env::var("MDNAV_TEST_POSTGRES").unwrap();
+        let mut client = postgres::Client::connect(&dsn, postgres::NoTls).unwrap();
+        client
+            .batch_execute(
+                "DROP SCHEMA IF EXISTS mdnav_a CASCADE; DROP SCHEMA IF EXISTS mdnav_b CASCADE;
+                 DROP SCHEMA IF EXISTS mdnav_c CASCADE; DROP ROLE IF EXISTS mdnav_reader;
+                 CREATE SCHEMA mdnav_a; CREATE SCHEMA mdnav_b; CREATE SCHEMA mdnav_c;
+                 CREATE TABLE mdnav_a.t (x int, y varchar(10) NOT NULL, z int, PRIMARY KEY (z, x));
+                 ALTER TABLE mdnav_a.t DROP COLUMN y;
+                 CREATE TABLE mdnav_b.t (n text);
+                 CREATE VIEW mdnav_b.v AS SELECT n FROM mdnav_b.t;
+                 CREATE TABLE mdnav_c.hidden (n int);
+                 CREATE ROLE mdnav_reader; GRANT USAGE ON SCHEMA mdnav_a, mdnav_b TO mdnav_reader;
+                 GRANT SELECT ON ALL TABLES IN SCHEMA mdnav_a, mdnav_b TO mdnav_reader;
+                 SET ROLE mdnav_reader;",
+            )
+            .unwrap();
+
+        let tables = postgres_schema(&mut client).unwrap();
+
+        let names: Vec<_> = tables
+            .iter()
+            .filter(|t| t.schema.starts_with("mdnav_"))
+            .map(|t| (t.schema.as_str(), t.name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [("mdnav_a", "t"), ("mdnav_b", "t"), ("mdnav_b", "v")]
+        );
+        assert!(tables.iter().all(|t| !t.schema.starts_with("pg_")));
+        let t = tables.iter().find(|t| t.schema == "mdnav_a").unwrap();
+        assert_eq!(t.columns.len(), 2);
+        assert!(t.columns.iter().all(|c| c.primary_key && !c.nullable));
+        assert_eq!(t.columns[0].data_type, "integer");
+    }
+
     #[test]
     fn sqlite_schema_lists_tables_and_columns_with_primary_keys() {
         let conn = memory_conn();
@@ -1093,6 +1442,43 @@ mod tests {
         let name_column = users.columns.iter().find(|c| c.name == "name").unwrap();
         assert!(!name_column.nullable);
         assert!(!name_column.primary_key);
+    }
+
+    #[test]
+    fn test_connection_reports_sqlite_version_and_never_creates_a_file() {
+        let dir = std::env::temp_dir().join(format!("mdnav-sql-test-conn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("no-existe.sqlite");
+        let message = test_connection(Engine::Sqlite, &missing.to_string_lossy()).unwrap();
+        assert!(message.contains("no existe"));
+        assert!(!missing.exists());
+
+        let real = dir.join("real.sqlite");
+        init_example_db(&real).unwrap();
+        let message = test_connection(Engine::Sqlite, &real.to_string_lossy()).unwrap();
+        assert!(message.starts_with("SQLite "));
+
+        let garbage = dir.join("texto.sqlite");
+        std::fs::write(&garbage, "esto no es una base de datos, es texto plano").unwrap();
+        assert!(test_connection(Engine::Sqlite, &garbage.to_string_lossy()).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_connection_rejects_a_malformed_connection_string() {
+        assert!(test_connection(Engine::Postgres, "esto no es una url").is_err());
+        assert!(test_connection(Engine::Mysql, "esto no es una url").is_err());
+    }
+
+    #[test]
+    fn short_version_keeps_engine_and_number() {
+        assert_eq!(
+            short_version("PostgreSQL 16.2 on x86_64-pc-linux-gnu, compiled by gcc"),
+            "PostgreSQL 16.2"
+        );
     }
 
     #[test]
