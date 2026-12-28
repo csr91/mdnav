@@ -1346,7 +1346,7 @@ fn render_sql_form_popup(frame: &mut Frame, app: &App) {
             Style::default().fg(Color::Gray)
         };
         let mut spans = vec![Span::styled(
-            format!("{marker}{:<12}", form.label(*field)),
+            format!("{marker}{:<13}", form.label(*field)),
             label_style,
         )];
         let text = form.display(*field);
@@ -1361,7 +1361,7 @@ fn render_sql_form_popup(frame: &mut Frame, app: &App) {
             let empty = text.is_empty();
             // A value longer than the row shows its tail, where typing
             // happens, instead of wrapping under the label.
-            let room = (inner.width as usize).saturating_sub(16).max(4);
+            let room = (inner.width as usize).saturating_sub(17).max(4);
             let length = text.chars().count();
             let text = if length > room {
                 let tail: String = text.chars().skip(length - (room - 1)).collect();
@@ -1483,8 +1483,13 @@ fn render_sql_tree(frame: &mut Frame, area: Rect, app: &App) {
                             == Some(environment.name.as_str());
                     let lock = if environment.secret { " 🔒" } else { "" };
                     let suffix = if active { "  (activo)" } else { "" };
+                    let access = if environment.read_only {
+                        "  [solo lectura]"
+                    } else {
+                        ""
+                    };
                     (
-                        format!("    env: {}{lock}{suffix}", environment.name),
+                        format!("    env: {}{lock}{access}{suffix}", environment.name),
                         Style::default().fg(Color::Magenta),
                     )
                 }
@@ -1844,6 +1849,9 @@ fn render_sql_query_field(frame: &mut Frame, area: Rect, app: &App) {
         .as_ref()
         .and_then(|path| app.sql.connections.iter().find(|c| &c.path == path))
     {
+        Some(connection) if app.sql_read_only() => {
+            format!(" Query · {} [solo lectura] ", connection.name)
+        }
         Some(connection) => format!(" Query · {} ", connection.name),
         None => String::from(" Query · (elegi una conexion en el arbol) "),
     };
@@ -2058,11 +2066,7 @@ fn render_sql_results(frame: &mut Frame, area: Rect, app: &App) {
         frame.render_widget(
             Paragraph::new(vec![
                 Line::from(Span::styled(
-                    format!(
-                        "{spinner} Ejecutando en {}… {}",
-                        in_flight.db_path,
-                        http::format_elapsed(elapsed)
-                    ),
+                    format!("{spinner} Ejecutando… {}", http::format_elapsed(elapsed)),
                     Style::default()
                         .fg(Color::Yellow)
                         .add_modifier(Modifier::BOLD),
@@ -2089,14 +2093,12 @@ fn render_sql_results(frame: &mut Frame, area: Rect, app: &App) {
     };
 
     if let Some(error) = result.error.as_ref() {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                error.clone(),
-                Style::default().fg(Color::Red),
-            )))
-            .wrap(Wrap { trim: false }),
-            inner,
-        );
+        let style = Style::default().fg(Color::Red);
+        let lines: Vec<Line> = error
+            .lines()
+            .map(|line| Line::from(Span::styled(line.to_string(), style)))
+            .collect();
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
         return;
     }
 

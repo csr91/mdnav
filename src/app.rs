@@ -3770,6 +3770,7 @@ Elegi un environment con e en el estudio, o con :@http env.",
             self.sql.last_run_db_path.clone(),
             self.sql.last_run_query.clone(),
             offset,
+            self.sql.last_run_read_only,
         ));
     }
 
@@ -3986,16 +3987,17 @@ Elegi un environment con e en el estudio, o con :@http env.",
         let engine = form.engine;
         let name = form.name.trim().to_string();
         let secret = form.secret;
+        let read_only = form.read_only;
         let outcome = match &mode {
             SqlFormMode::NewConnection => {
                 let Some(root) = self.sql.connections_root.clone() else {
                     return Ok(());
                 };
-                sql_studio::create_connection(&root, &name, engine, &value, secret)
+                sql_studio::create_connection(&root, &name, engine, &value, secret, read_only)
                     .map(|path| (path, format!("Conexion \"{name}\" creada")))
             }
             SqlFormMode::NewEnvironment { connection_dir, .. } => {
-                sql_studio::create_environment(connection_dir, &name, &value, secret)
+                sql_studio::create_environment(connection_dir, &name, &value, secret, read_only)
                     .map(|()| (connection_dir.clone(), format!("Entorno \"{name}\" creado")))
             }
             SqlFormMode::EditEnvironment {
@@ -4003,12 +4005,13 @@ Elegi un environment con e en el estudio, o con :@http env.",
                 env_name,
                 ..
             } => {
-                sql_studio::update_environment(connection_dir, env_name, &value, secret).map(|()| {
-                    (
-                        connection_dir.clone(),
-                        format!("Entorno \"{env_name}\" actualizado"),
-                    )
-                })
+                sql_studio::update_environment(connection_dir, env_name, &value, secret, read_only)
+                    .map(|()| {
+                        (
+                            connection_dir.clone(),
+                            format!("Entorno \"{env_name}\" actualizado"),
+                        )
+                    })
             }
         };
         match outcome {
@@ -4363,6 +4366,10 @@ Elegi un environment con e en el estudio, o con :@http env.",
                 String::from("Elegi un entorno en el arbol (Enter), o crea uno con Shift+E");
             return;
         };
+        let read_only = connection
+            .environments
+            .iter()
+            .any(|entry| entry.name == env_name && entry.read_only);
         let query = self.sql.query_input.text().trim().to_string();
         if query.is_empty() {
             self.status = String::from("Escribi una consulta SQL");
@@ -4378,10 +4385,25 @@ Elegi un environment con e en el estudio, o con :@http env.",
         self.sql.last_run_engine = engine;
         self.sql.last_run_query = query.clone();
         self.sql.last_run_db_path = conn_value.clone();
+        self.sql.last_run_read_only = read_only;
         let shown = query.split_whitespace().collect::<Vec<_>>().join(" ");
         self.status = format!("Ejecutando en [{env_name}]: {shown}");
-        self.sql.in_flight = Some(sql::spawn_query(engine, conn_value, query, 0));
+        self.sql.in_flight = Some(sql::spawn_query(engine, conn_value, query, 0, read_only));
         self.sql.focus = SqlFocus::Results;
+    }
+
+    /// Whether the next query would run in read-only mode.
+    pub fn sql_read_only(&self) -> bool {
+        let Some(index) = self.sql.active_index() else {
+            return false;
+        };
+        let connection = &self.sql.connections[index];
+        resolve_sql_environment(connection, &self.config.sql_environments).is_some_and(
+            |(name, _, _)| {
+                let mut environments = connection.environments.iter();
+                environments.any(|entry| entry.name == name && entry.read_only)
+            },
+        )
     }
 
     pub fn sql_busy(&self) -> bool {

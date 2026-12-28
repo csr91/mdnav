@@ -278,6 +278,22 @@ fn sqlite_value_to_string(value: ValueRef) -> String {
     }
 }
 
+/// What the server said. The driver's own text for it is just "db error".
+fn postgres_error(err: &postgres::Error) -> String {
+    let Some(db) = err.as_db_error() else {
+        return err.to_string();
+    };
+    let mut text = format!("{}: {}", db.severity(), db.message());
+    if let Some(postgres::error::ErrorPosition::Original(at)) = db.position() {
+        text.push_str(&format!(" (caracter {at})"));
+    }
+    for more in [db.detail(), db.hint()].into_iter().flatten() {
+        text.push('\n');
+        text.push_str(more);
+    }
+    text
+}
+
 fn run_postgres(
     client: &mut postgres::Client,
     sql: &str,
@@ -286,7 +302,7 @@ fn run_postgres(
 ) -> QueryResult {
     let stmt = match client.prepare(sql) {
         Ok(stmt) => stmt,
-        Err(err) => return QueryResult::failed(err.to_string(), started.elapsed()),
+        Err(err) => return QueryResult::failed(postgres_error(&err), started.elapsed()),
     };
 
     if stmt.columns().is_empty() {
@@ -296,7 +312,7 @@ fn run_postgres(
                 elapsed: started.elapsed(),
                 ..QueryResult::default()
             },
-            Err(err) => QueryResult::failed(err.to_string(), started.elapsed()),
+            Err(err) => QueryResult::failed(postgres_error(&err), started.elapsed()),
         };
     }
 
@@ -309,13 +325,13 @@ fn run_postgres(
 
     let mut cursor = match client.query_raw(&stmt, Vec::<i32>::new()) {
         Ok(rows) => rows,
-        Err(err) => return QueryResult::failed(err.to_string(), started.elapsed()),
+        Err(err) => return QueryResult::failed(postgres_error(&err), started.elapsed()),
     };
 
     for _ in 0..offset {
         match cursor.next() {
             Ok(Some(_)) => {}
-            Err(err) => return QueryResult::failed(err.to_string(), started.elapsed()),
+            Err(err) => return QueryResult::failed(postgres_error(&err), started.elapsed()),
             Ok(None) => {
                 return QueryResult {
                     columns,
@@ -336,7 +352,7 @@ fn run_postgres(
                     .collect();
                 rows.push(values);
             }
-            Err(err) => return QueryResult::failed(err.to_string(), started.elapsed()),
+            Err(err) => return QueryResult::failed(postgres_error(&err), started.elapsed()),
             Ok(None) => {
                 return QueryResult {
                     columns,
@@ -550,7 +566,7 @@ fn postgres_schema(client: &mut postgres::Client) -> Result<Vec<TableInfo>, Stri
           AND has_schema_privilege(n.oid, 'USAGE')
           AND has_any_column_privilege(c.oid, 'SELECT')
         ORDER BY n.nspname, c.relname, a.attnum";
-    let rows = client.query(sql, &[]).map_err(|err| err.to_string())?;
+    let rows = client.query(sql, &[]).map_err(|err| postgres_error(&err))?;
     Ok(group_columns_into_tables(rows.into_iter().map(|row| {
         let column = ColumnInfo {
             name: row.get(2),
@@ -636,7 +652,7 @@ pub fn spawn_schema(engine: Engine, conn_string: String) -> SchemaInFlight {
             Engine::Postgres => postgres_tls(&conn_string)
                 .and_then(|(dsn, _insecure, tls)| {
                     postgres::Client::connect(&dsn, tls)
-                        .map_err(|err| format!("No se pudo conectar: {err}"))
+                        .map_err(|err| format!("No se pudo conectar: {}", error_chain(&err)))
                 })
                 .and_then(|mut client| postgres_schema(&mut client)),
             Engine::Mysql => mysql_connect(&conn_string)
@@ -957,7 +973,6 @@ impl Canceler {
 /// `http::InFlight`, plus `cancel`, which HTTP never needed since a stuck
 /// request is far rarer than a slow query.
 pub struct InFlight {
-    pub db_path: String,
     pub started: Instant,
     receiver: Receiver<QueryResult>,
     canceler: Arc<Mutex<Option<Canceler>>>,
@@ -986,15 +1001,63 @@ impl InFlight {
     }
 }
 
-pub fn spawn_query(engine: Engine, conn_string: String, sql: String, offset: usize) -> InFlight {
+fn open_sqlite(path: &str, read_only: bool) -> rusqlite::Result<Connection> {
+    if read_only {
+        Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    } else {
+        Connection::open(path)
+    }
+}
+
+/// Makes everything that runs on this connection from now on read-only. The
+/// server enforces it: nothing here tries to understand the query.
+fn postgres_read_only(client: &mut postgres::Client) -> Result<(), String> {
+    // An open transaction rather than a session setting: it also holds
+    // behind a pooler, and it is rolled back when the connection closes.
+    client
+        .batch_execute("BEGIN TRANSACTION READ ONLY")
+        .map_err(|err| format!("No se pudo activar solo lectura: {}", postgres_error(&err)))
+}
+
+fn mysql_read_only(conn: &mut mysql::Conn) -> Result<(), String> {
+    // The session setting still holds if the query ends the transaction.
+    conn.query_drop("SET SESSION TRANSACTION READ ONLY")
+        .and_then(|()| conn.query_drop("START TRANSACTION READ ONLY"))
+        .map_err(|err| format!("No se pudo activar solo lectura: {err}"))
+}
+
+/// The engines word it differently; say where the limit comes from.
+fn explain_read_only(mut result: QueryResult) -> QueryResult {
+    if let Some(error) = result.error.as_mut() {
+        let lower = error.to_lowercase();
+        if ["read-only", "read only", "readonly"]
+            .iter()
+            .any(|words| lower.contains(words))
+        {
+            error.push_str(
+                "\n\nEsta conexion esta en solo lectura. Se cambia con e sobre el entorno.",
+            );
+        }
+    }
+    result
+}
+
+/// `read_only` has the engine reject any statement that would change
+/// something; if that cannot be set up, the query does not run at all.
+pub fn spawn_query(
+    engine: Engine,
+    worker_conn_string: String,
+    sql: String,
+    offset: usize,
+    read_only: bool,
+) -> InFlight {
     let (sender, receiver) = mpsc::channel();
     let canceler: Arc<Mutex<Option<Canceler>>> = Arc::new(Mutex::new(None));
     let canceler_for_worker = Arc::clone(&canceler);
-    let worker_conn_string = conn_string.clone();
     thread::spawn(move || {
         let started = Instant::now();
         let result = match engine {
-            Engine::Sqlite => match Connection::open(&worker_conn_string) {
+            Engine::Sqlite => match open_sqlite(&worker_conn_string, read_only) {
                 Ok(conn) => {
                     *canceler_for_worker.lock().unwrap() =
                         Some(Canceler::Sqlite(conn.get_interrupt_handle()));
@@ -1012,10 +1075,18 @@ pub fn spawn_query(engine: Engine, conn_string: String, sql: String, offset: usi
                             token: client.cancel_token(),
                             insecure,
                         });
-                        run_postgres(&mut client, &sql, started, offset)
+                        let ready = if read_only {
+                            postgres_read_only(&mut client)
+                        } else {
+                            Ok(())
+                        };
+                        match ready {
+                            Ok(()) => run_postgres(&mut client, &sql, started, offset),
+                            Err(err) => QueryResult::failed(err, started.elapsed()),
+                        }
                     }
                     Err(err) => QueryResult::failed(
-                        format!("No se pudo conectar: {err}"),
+                        format!("No se pudo conectar: {}", error_chain(&err)),
                         started.elapsed(),
                     ),
                 },
@@ -1029,17 +1100,29 @@ pub fn spawn_query(engine: Engine, conn_string: String, sql: String, offset: usi
                             connection_id: id,
                         });
                     }
-                    run_mysql(&mut conn, &sql, started, offset)
+                    let ready = if read_only {
+                        mysql_read_only(&mut conn)
+                    } else {
+                        Ok(())
+                    };
+                    match ready {
+                        Ok(()) => run_mysql(&mut conn, &sql, started, offset),
+                        Err(err) => QueryResult::failed(err, started.elapsed()),
+                    }
                 }
                 Err(err) => {
                     QueryResult::failed(format!("No se pudo conectar: {err}"), started.elapsed())
                 }
             },
         };
+        let result = if read_only {
+            explain_read_only(result)
+        } else {
+            result
+        };
         let _ = sender.send(result);
     });
     InFlight {
-        db_path: conn_string,
         started: Instant::now(),
         receiver,
         canceler,
@@ -1179,6 +1262,7 @@ mod tests {
                  )",
             ),
             0,
+            false,
         );
         thread::sleep(Duration::from_millis(50));
         in_flight.cancel();
@@ -1209,6 +1293,94 @@ mod tests {
         assert_eq!(Engine::from_stored(""), Engine::Sqlite);
         assert_eq!(Engine::from_stored("unknown"), Engine::Sqlite);
         assert_eq!(Engine::from_stored("mysql"), Engine::Mysql);
+    }
+
+    fn run(engine: Engine, dsn: &str, sql: &str, read_only: bool) -> QueryResult {
+        let query = spawn_query(engine, dsn.to_string(), sql.to_string(), 0, read_only);
+        loop {
+            if let Some(result) = query.try_finish() {
+                return result;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Every statement fails in read-only mode and leaves the table alone.
+    fn assert_read_only(engine: Engine, dsn: &str, extra: &[&str]) {
+        for sql in [
+            "DROP TABLE IF EXISTS mdnav_ro",
+            "CREATE TABLE mdnav_ro (n int)",
+            "INSERT INTO mdnav_ro VALUES (1), (2)",
+        ] {
+            assert_eq!(run(engine, dsn, sql, false).error, None, "{sql}");
+        }
+        let common = [
+            "DELETE FROM mdnav_ro",
+            "UPDATE mdnav_ro SET n = 9",
+            "INSERT INTO mdnav_ro VALUES (3)",
+            "DROP TABLE mdnav_ro",
+            "ALTER TABLE mdnav_ro ADD COLUMN m int",
+            "CREATE TABLE mdnav_ro2 (n int)",
+        ];
+        for sql in common.iter().chain(extra) {
+            let error = run(engine, dsn, sql, true).error;
+            assert!(
+                error.as_ref().is_some_and(|e| e.contains("solo lectura")),
+                "{sql}: {error:?}"
+            );
+        }
+        let left = run(engine, dsn, "SELECT n FROM mdnav_ro ORDER BY n", true);
+        assert_eq!(left.rows, [["1"], ["2"]]);
+        assert_eq!(run(engine, dsn, "DROP TABLE mdnav_ro", false).error, None);
+    }
+
+    #[test]
+    fn sqlite_read_only_rejects_every_change() {
+        let path = std::env::temp_dir().join(format!("mdnav-ro-{}.sqlite", std::process::id()));
+        let dsn = path.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&path);
+        // A missing file is an error, not an empty database.
+        assert!(run(Engine::Sqlite, &dsn, "SELECT 1", true).error.is_some());
+        assert!(!path.exists());
+        assert_read_only(Engine::Sqlite, &dsn, &[]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_read_only_rejects_every_change() {
+        let dsn = std::env::var("MDNAV_TEST_POSTGRES").unwrap();
+        assert_read_only(
+            Engine::Postgres,
+            &dsn,
+            &[
+                "TRUNCATE mdnav_ro",
+                "WITH gone AS (DELETE FROM mdnav_ro RETURNING n) SELECT * FROM gone",
+                "EXPLAIN ANALYZE DELETE FROM mdnav_ro",
+                "DO $$ BEGIN DELETE FROM mdnav_ro; END $$",
+            ],
+        );
+        let typo = run(Engine::Postgres, &dsn, "SELECT * FROM no_existe", false);
+        assert!(typo.error.unwrap().contains("\"no_existe\" does not exist"));
+    }
+
+    /// `MDNAV_TEST_MYSQL=mysql://... cargo test -- --ignored mysql`
+    #[test]
+    #[ignore]
+    fn mysql_read_only_rejects_every_change() {
+        let dsn = std::env::var("MDNAV_TEST_MYSQL").unwrap();
+        assert_read_only(Engine::Mysql, &dsn, &["TRUNCATE mdnav_ro"]);
+        // Only the first statement's outcome is reported: look at the data.
+        for sql in [
+            "CREATE TABLE mdnav_ro3 (n int)",
+            "INSERT INTO mdnav_ro3 VALUES (1)",
+        ] {
+            assert_eq!(run(Engine::Mysql, &dsn, sql, false).error, None);
+        }
+        run(Engine::Mysql, &dsn, "COMMIT; DELETE FROM mdnav_ro3", true);
+        let left = run(Engine::Mysql, &dsn, "SELECT n FROM mdnav_ro3", true);
+        assert_eq!(left.rows, [["1"]]);
+        run(Engine::Mysql, &dsn, "DROP TABLE mdnav_ro3", false);
     }
 
     /// Needs a throwaway server:

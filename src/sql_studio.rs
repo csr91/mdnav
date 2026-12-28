@@ -37,6 +37,8 @@ struct EnvironmentFile {
     name: String,
     #[serde(default)]
     secret: bool,
+    #[serde(default)]
+    read_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     value: Option<String>,
 }
@@ -56,6 +58,8 @@ struct ConnectionFile {
 pub struct SqlEnvironmentEntry {
     pub name: String,
     pub secret: bool,
+    /// Queries run here cannot change anything: the engine rejects them.
+    pub read_only: bool,
     pub value: String,
 }
 
@@ -191,6 +195,7 @@ pub struct SqlStudio {
     pub last_run_engine: Engine,
     pub last_run_query: String,
     pub last_run_db_path: String,
+    pub last_run_read_only: bool,
     pub grid: ResultGrid,
     /// While the result has the focus it takes the whole screen (Shift+0).
     pub result_expanded: bool,
@@ -223,6 +228,7 @@ impl Default for SqlStudio {
             last_run_engine: Engine::default(),
             last_run_query: String::new(),
             last_run_db_path: String::new(),
+            last_run_read_only: false,
             grid: ResultGrid::default(),
             result_expanded: false,
             prompt: None,
@@ -500,6 +506,7 @@ fn create_example_connection(dir: &Path) -> Result<()> {
         vec![EnvironmentFile {
             name: DEFAULT_ENVIRONMENT.to_string(),
             secret: false,
+            read_only: false,
             value: Some(db_path.to_string_lossy().into_owned()),
         }],
     )?;
@@ -587,6 +594,7 @@ fn resolve_environments(dir: &Path, file: &ConnectionFile) -> Vec<SqlEnvironment
                 SqlEnvironmentEntry {
                     name: entry.name.clone(),
                     secret: entry.secret,
+                    read_only: entry.read_only,
                     value,
                 }
             })
@@ -596,6 +604,7 @@ fn resolve_environments(dir: &Path, file: &ConnectionFile) -> Vec<SqlEnvironment
         Some(path) => vec![SqlEnvironmentEntry {
             name: DEFAULT_ENVIRONMENT.to_string(),
             secret: false,
+            read_only: false,
             value: path.clone(),
         }],
         None => Vec::new(),
@@ -671,6 +680,7 @@ fn migrate_legacy_path(file: &mut ConnectionFile) {
             file.environments.push(EnvironmentFile {
                 name: DEFAULT_ENVIRONMENT.to_string(),
                 secret: false,
+                read_only: false,
                 value: Some(path),
             });
         }
@@ -687,6 +697,7 @@ pub fn create_connection(
     engine: Engine,
     value: &str,
     secret: bool,
+    read_only: bool,
 ) -> Result<PathBuf> {
     validate_entry_name(name)?;
     let value = value.trim();
@@ -707,6 +718,7 @@ pub fn create_connection(
         vec![EnvironmentFile {
             name: DEFAULT_ENVIRONMENT.to_string(),
             secret,
+            read_only,
             value: (!secret).then(|| value.to_string()),
         }],
     )?;
@@ -773,6 +785,7 @@ pub fn create_environment(
     name: &str,
     value: &str,
     secret: bool,
+    read_only: bool,
 ) -> Result<()> {
     validate_entry_name(name)?;
     let value = value.trim();
@@ -790,12 +803,14 @@ pub fn create_environment(
         file.environments.push(EnvironmentFile {
             name: name.to_string(),
             secret: true,
+            read_only,
             value: None,
         });
     } else {
         file.environments.push(EnvironmentFile {
             name: name.to_string(),
             secret: false,
+            read_only,
             value: Some(value.to_string()),
         });
     }
@@ -809,6 +824,7 @@ pub fn update_environment(
     name: &str,
     value: &str,
     secret: bool,
+    read_only: bool,
 ) -> Result<()> {
     let value = value.trim();
     if value.is_empty() {
@@ -834,6 +850,7 @@ pub fn update_environment(
         entry.value = Some(value.to_string());
     }
     entry.secret = secret;
+    entry.read_only = read_only;
     save_connection_file(connection_dir, &file)
 }
 
@@ -898,6 +915,7 @@ pub fn duplicate_environment(connection_dir: &Path, name: &str) -> Result<String
     file.environments.push(EnvironmentFile {
         name: candidate.clone(),
         secret: source.secret,
+        read_only: source.read_only,
         value: source.value,
     });
     save_connection_file(connection_dir, &file)?;
@@ -1122,6 +1140,7 @@ mod tests {
             Engine::Sqlite,
             &db_path.to_string_lossy(),
             false,
+            false,
         )
         .unwrap();
         assert!(created.join(CONNECTION_FILE).exists());
@@ -1152,6 +1171,7 @@ mod tests {
             "local",
             Engine::Sqlite,
             &db_path.to_string_lossy(),
+            false,
             false,
         )
         .unwrap();
@@ -1196,6 +1216,7 @@ mod tests {
             Engine::Sqlite,
             &db_path.to_string_lossy(),
             false,
+            false,
         )
         .unwrap();
 
@@ -1238,6 +1259,7 @@ mod tests {
             Engine::Sqlite,
             &db_path.to_string_lossy(),
             false,
+            false,
         )
         .unwrap();
 
@@ -1246,6 +1268,7 @@ mod tests {
             "prod",
             "postgres://user:s3cret@host/db",
             true,
+            false,
         )
         .unwrap();
 
@@ -1264,7 +1287,7 @@ mod tests {
         let dir = temp_dir("secret-conn");
         let value = "postgres://ana:s3cret@host:5432/ventas";
         let connection_dir =
-            create_connection(&dir, "ventas", Engine::Postgres, value, true).unwrap();
+            create_connection(&dir, "ventas", Engine::Postgres, value, true, false).unwrap();
 
         let toml_text = fs::read_to_string(connection_dir.join(CONNECTION_FILE)).unwrap();
         assert!(!toml_text.contains("s3cret"));
@@ -1294,6 +1317,7 @@ mod tests {
             Engine::Postgres,
             "postgres://ana:vieja@host/ventas",
             false,
+            false,
         )
         .unwrap();
         let toml_path = connection_dir.join(CONNECTION_FILE);
@@ -1301,7 +1325,14 @@ mod tests {
 
         // Plain -> secret: the new value lands in .env only.
         let secret_value = "postgres://ana:nueva@host/ventas";
-        update_environment(&connection_dir, DEFAULT_ENVIRONMENT, secret_value, true).unwrap();
+        update_environment(
+            &connection_dir,
+            DEFAULT_ENVIRONMENT,
+            secret_value,
+            true,
+            false,
+        )
+        .unwrap();
         let toml_text = fs::read_to_string(&toml_path).unwrap();
         assert!(!toml_text.contains("vieja") && !toml_text.contains("nueva"));
         let connection = load_connection(&connection_dir).unwrap();
@@ -1310,14 +1341,47 @@ mod tests {
 
         // Secret -> plain: back in the toml, and gone from .env.
         let plain_value = "postgres://ana@host/ventas";
-        update_environment(&connection_dir, DEFAULT_ENVIRONMENT, plain_value, false).unwrap();
+        update_environment(
+            &connection_dir,
+            DEFAULT_ENVIRONMENT,
+            plain_value,
+            false,
+            false,
+        )
+        .unwrap();
         let connection = load_connection(&connection_dir).unwrap();
         assert!(!connection.environments[0].secret);
         assert_eq!(env_value(&connection, DEFAULT_ENVIRONMENT), plain_value);
         assert!(http::read_dotenv(&connection_dir).is_empty());
 
-        assert!(update_environment(&connection_dir, "no-existe", plain_value, false).is_err());
-        assert!(update_environment(&connection_dir, DEFAULT_ENVIRONMENT, "  ", false).is_err());
+        assert!(
+            update_environment(&connection_dir, "no-existe", plain_value, false, false).is_err()
+        );
+        assert!(
+            update_environment(&connection_dir, DEFAULT_ENVIRONMENT, "  ", false, false).is_err()
+        );
+    }
+
+    #[test]
+    fn read_only_is_stored_and_survives_renames_and_copies() {
+        let dir = temp_dir("read-only");
+        let path =
+            create_connection(&dir, "dwh", Engine::Postgres, "postgres://h/b", true, true).unwrap();
+        rename_environment(&path, DEFAULT_ENVIRONMENT, "prod").unwrap();
+        duplicate_environment(&path, "prod").unwrap();
+        create_environment(&path, "dev", "postgres://h/dev", false, false).unwrap();
+        let flags = |dir: &Path| -> Vec<bool> {
+            let connection = load_connection(dir).unwrap();
+            connection
+                .environments
+                .iter()
+                .map(|e| e.read_only)
+                .collect()
+        };
+        assert_eq!(flags(&path), [true, true, false]);
+        update_environment(&path, "prod", "postgres://h/b", true, false).unwrap();
+        assert_eq!(flags(&path), [false, true, false]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1331,9 +1395,10 @@ mod tests {
             Engine::Sqlite,
             &db_path.to_string_lossy(),
             false,
+            false,
         )
         .unwrap();
-        create_environment(&connection_dir, "staging", "secreta", true).unwrap();
+        create_environment(&connection_dir, "staging", "secreta", true, false).unwrap();
 
         rename_environment(&connection_dir, "staging", "qa").unwrap();
         let connection = load_connection(&connection_dir).unwrap();

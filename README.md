@@ -257,6 +257,8 @@ Ejecutar con `F5` escribe la query en su `.sql` si vino del árbol, y la escritu
 
 Cada ejecución corre una sola sentencia y abre su propia conexión. Un `SELECT` trae el resultado de a 200 filas: `PgDn` vuelve a correr la última query ejecutada (no la que estés escribiendo) desde la fila siguiente y `PgUp` vuelve a la página anterior. La barra inferior muestra `Filas X-Y` y avisa si hay más. Un `INSERT`, `UPDATE`, `DELETE` o DDL muestra las filas afectadas. Las celdas se truncan al ancho de la columna y `NULL` se ve como `NULL`. En SQLite un blob se ve como `<blob N bytes>`; en PostgreSQL un tipo que mdnav no sabe mostrar (arrays, intervalos, `bytea`...) se ve como `<tipo no soportado>`, por ejemplo `<bytea no soportado>`; en MySQL todo valor se muestra como texto.
 
+**Solo lectura:** la opción **Solo lectura** del formulario es por entorno, así `prod` puede tenerla y `dev` no. La base misma rechaza cualquier cambio (`INSERT`, `UPDATE`, `DELETE`, `DROP`...), y el árbol y el título de la query lo muestran con `[solo lectura]`. Evita accidentes; no reemplaza a un usuario sin permiso de escritura.
+
 **Varias líneas:** `Enter` baja de línea y nunca ejecuta, y pegar un texto respeta sus saltos. Los números marcan las líneas de la query: una fila sin número es la continuación de una línea que no entró a lo ancho. El panel crece con la query hasta la mitad del alto.
 
 **Copiar resultados:** una celda sola se copia tal cual y varias van separadas por tabs, listas para pegar en una planilla. Se copia el valor completo aunque en pantalla salga cortado (`…`), y solo entran las filas de la página cargada.

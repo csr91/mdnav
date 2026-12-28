@@ -252,6 +252,7 @@ pub enum SqlFormField {
     Tls,
     VerifyCert,
     Secret,
+    ReadOnly,
 }
 
 pub enum SqlFormTest {
@@ -269,6 +270,7 @@ pub struct SqlConnForm {
     pub value: String,
     pub parts: ConnParts,
     pub secret: bool,
+    pub read_only: bool,
     /// True when an existing value could not be split into `parts`.
     pub raw: bool,
     pub focus: usize,
@@ -292,6 +294,7 @@ impl SqlConnForm {
             // A server connection string almost always carries a password,
             // so it stays out of `connection.toml` unless the user opts out.
             secret: engine != Engine::Sqlite,
+            read_only: false,
             raw: false,
             focus: 0,
             reveal_password: false,
@@ -333,6 +336,7 @@ impl SqlConnForm {
             engine,
         );
         form.secret = environment.secret;
+        form.read_only = environment.read_only;
         if engine == Engine::Sqlite {
             form.value = environment.value.clone();
         } else {
@@ -397,6 +401,7 @@ impl SqlConnForm {
         if self.engine != Engine::Sqlite {
             fields.push(SqlFormField::Secret);
         }
+        fields.push(SqlFormField::ReadOnly);
         fields
     }
 
@@ -418,6 +423,7 @@ impl SqlConnForm {
                 | SqlFormField::Tls
                 | SqlFormField::VerifyCert
                 | SqlFormField::Secret
+                | SqlFormField::ReadOnly
         )
     }
 
@@ -443,6 +449,7 @@ impl SqlConnForm {
             SqlFormField::Tls => "TLS",
             SqlFormField::VerifyCert => "Certificado",
             SqlFormField::Secret => "Secreto",
+            SqlFormField::ReadOnly => "Solo lectura",
         }
     }
 
@@ -474,6 +481,11 @@ impl SqlConnForm {
             } else {
                 "no (queda en connection.toml)"
             }),
+            SqlFormField::ReadOnly => String::from(if self.read_only {
+                "si (la base rechaza los cambios)"
+            } else {
+                "no (se puede modificar)"
+            }),
         }
     }
 
@@ -499,7 +511,8 @@ impl SqlConnForm {
             SqlFormField::Engine
             | SqlFormField::Tls
             | SqlFormField::VerifyCert
-            | SqlFormField::Secret => None,
+            | SqlFormField::Secret
+            | SqlFormField::ReadOnly => None,
         }
     }
 
@@ -557,6 +570,7 @@ impl SqlConnForm {
             }
             SqlFormField::VerifyCert => self.parts.verify_cert = !self.parts.verify_cert,
             SqlFormField::Secret => self.secret = !self.secret,
+            SqlFormField::ReadOnly => self.read_only = !self.read_only,
             _ => return,
         }
         self.touched();
@@ -769,6 +783,7 @@ mod tests {
                 SqlFormField::Tls,
                 SqlFormField::VerifyCert,
                 SqlFormField::Secret,
+                SqlFormField::ReadOnly,
             ]
         );
 
@@ -786,7 +801,8 @@ mod tests {
             vec![
                 SqlFormField::Name,
                 SqlFormField::Engine,
-                SqlFormField::Value
+                SqlFormField::Value,
+                SqlFormField::ReadOnly
             ]
         );
     }
@@ -865,6 +881,7 @@ mod tests {
         let environment = SqlEnvironmentEntry {
             name: String::from("prod"),
             secret: true,
+            read_only: true,
             value: String::from("postgres://ana:clave@db:5432/ventas"),
         };
         let mut form = SqlConnForm::edit_environment(
@@ -882,6 +899,7 @@ mod tests {
         let dsn = SqlEnvironmentEntry {
             name: String::from("dev"),
             secret: false,
+            read_only: false,
             value: String::from("host=localhost user=ana dbname=ventas"),
         };
         let mut form = SqlConnForm::edit_environment(
@@ -893,7 +911,11 @@ mod tests {
         assert!(form.raw);
         assert_eq!(
             form.fields(),
-            vec![SqlFormField::Value, SqlFormField::Secret]
+            vec![
+                SqlFormField::Value,
+                SqlFormField::Secret,
+                SqlFormField::ReadOnly
+            ]
         );
         assert_eq!(form.connection_value().unwrap(), dsn.value);
     }
