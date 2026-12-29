@@ -228,6 +228,9 @@ Para ejecutar hace falta una conexión activa y un entorno. `Enter` sobre una co
 | `Ctrl+Z` | en la query, deshacer |
 | `v` / `V`, `Shift+flechas` | en el resultado, seleccionar celdas / filas enteras; `Ctrl+A` toda la página, `Esc` suelta |
 | `y` / `Y` | en el resultado, copiar la celda o la selección / lo mismo con los títulos |
+| `Ctrl+T` / `Ctrl+W` | pestaña nueva / cerrar la actual |
+| `F2` / `F3` | pestaña anterior / siguiente |
+| `Shift+1..5` | en el árbol o el resultado, ancho de la columna izquierda |
 | `Shift+0` | con el foco en el resultado, pantalla completa o volver |
 | `Tab` / `Shift+Tab` | árbol → query → resultado (`Shift+Tab` al revés) |
 | `Enter` | en el árbol, activar conexión, elegir entorno, abrir query o desplegar `Tablas` y una tabla; en la query, bajar de línea |
@@ -240,12 +243,16 @@ Para ejecutar hace falta una conexión activa y un entorno. `Enter` sobre una co
 | `c` | conexión nueva (formulario) |
 | `e` | editar la conexión o el entorno del cursor (formulario) |
 | `Shift+E` | entorno nuevo en la conexión del cursor (formulario) |
-| `n` | query nueva con el texto del editor |
+| `n` | guardar el texto de la pestaña como query nueva |
 | `r` | renombrar (el nombre no puede llevar `.` ni `/`) |
 | `y` | duplicar la conexión, el entorno o la query |
 | `x` | borrar, con confirmación; en el resultado, cancelar la consulta en curso |
 | `PgDn` / `PgUp` | página siguiente / anterior del resultado |
-| `Esc` | salir del estudio |
+| `Esc` | salir del estudio (las pestañas quedan) |
+
+**Pestañas:** cada pestaña tiene su query, su conexión, su resultado y su consulta en curso, así que se puede dejar una corriendo y seguir en otra. `Enter` sobre una query del árbol va a su pestaña si ya está abierta; si no, la abre en una nueva (o en la actual si está vacía). La barra aparece con dos o más pestañas; `*` marca texto sin guardar ni ejecutar. El entorno activo es de la conexión: cambiarlo afecta a todas las pestañas que la usan.
+
+**Memoria:** salir con `Esc` no pierde nada: al volver a `:@sql` están las mismas pestañas, con su texto y su resultado, y una consulta en curso sigue corriendo. Las pestañas duran hasta cerrar mdnav. Si al cerrarlo queda alguna sin guardar ni ejecutar, la muestra y pregunta antes de perderla.
 
 Cada conexión puede tener varios entornos (dev, staging, prod...), cada uno con su valor. Un entorno secreto no guarda el valor en `connection.toml`: va al `.env` de la conexión, bajo el nombre del entorno en mayúsculas. En PostgreSQL y MySQL el formulario marca **Secreto** por defecto, porque el connection string suele llevar la clave; `e` permite cambiarlo después y mueve el valor de un archivo al otro. Duplicar una conexión copia la carpeta entera, `.env` incluido.
 
@@ -253,7 +260,7 @@ Cada conexión puede tener varios entornos (dev, staging, prod...), cada uno con
 
 **Tablas:** `Enter` sobre la rama `Tablas` de una conexión (`Schemas` en PostgreSQL) lista sus tablas usando el entorno activo de esa conexión (o el único que tenga), y `Enter` sobre una tabla muestra sus columnas con el tipo, 🔑 si es primary key y `NOT NULL` si no acepta nulos. Mientras carga se ve `Tablas (cargando...)`, después la cantidad de tablas (o de schemas); si falla se ve el error y otro `Enter` reintenta. En SQLite salen las tablas de `sqlite_master` (sin las internas `sqlite_*`), en PostgreSQL las tablas y vistas de todos los schemas que el usuario puede leer, agrupadas por schema (`Enter` sobre un schema lo despliega), y en MySQL las de la base del connection string. La lista se carga una vez y queda en memoria hasta que salís del estudio: después `Enter` solo la pliega o la despliega, aunque cambies de entorno. Se carga un esquema por vez.
 
-Ejecutar con `F5` escribe la query en su `.sql` si vino del árbol, y la escritura es atómica. No hay otro guardado. Si salís con texto que no guardaste ni ejecutaste, pregunta `g` guardar, `d` descartar o `Esc` seguir editando; si ese texto no tiene archivo, `g` pide un nombre y lo guarda como query nueva.
+Ejecutar con `F5` escribe la query en su `.sql` si vino del árbol, y la escritura es atómica. No hay otro guardado. Si cerrás una pestaña con texto que no guardaste ni ejecutaste, pregunta `g` guardar, `d` descartar o `Esc` seguir editando; si ese texto no tiene archivo, `g` pide un nombre y lo guarda como query nueva.
 
 Cada ejecución corre una sola sentencia y abre su propia conexión. Un `SELECT` trae el resultado de a 200 filas: `PgDn` vuelve a correr la última query ejecutada (no la que estés escribiendo) desde la fila siguiente y `PgUp` vuelve a la página anterior. La barra inferior muestra `Filas X-Y` y avisa si hay más. Un `INSERT`, `UPDATE`, `DELETE` o DDL muestra las filas afectadas. Las celdas se truncan al ancho de la columna y `NULL` se ve como `NULL`. En SQLite un blob se ve como `<blob N bytes>`; en PostgreSQL un tipo que mdnav no sabe mostrar (arrays, intervalos, `bytea`...) se ve como `<tipo no soportado>`, por ejemplo `<bytea no soportado>`; en MySQL todo valor se muestra como texto.
 
@@ -265,7 +272,7 @@ Cada ejecución corre una sola sentencia y abre su propia conexión. Un `SELECT`
 
 **Sugerencias:** mientras escribís la query aparecen los schemas y tablas que coinciden, y las columnas de las tablas que ya están en la query (también por alias: `j.`). Salen de la misma lista que el árbol, que se carga sola la primera vez que escribís.
 
-Las consultas salen en un thread aparte: la UI no se congela. Mientras una corre, `x` en el resultado la cancela según el motor: SQLite la interrumpe directamente, PostgreSQL manda el pedido de cancelación del protocolo por una conexión aparte y MySQL abre otra conexión y ejecuta `KILL QUERY` sobre la de la consulta, así que el usuario necesita permiso para hacerlo. Si la conexión todavía no terminó de abrirse, `x` no hace nada. `Esc` sale del estudio abandonándola.
+Las consultas salen en un thread aparte: la UI no se congela. Mientras una corre, `x` en el resultado la cancela según el motor: SQLite la interrumpe directamente, PostgreSQL manda el pedido de cancelación del protocolo por una conexión aparte y MySQL abre otra conexión y ejecuta `KILL QUERY` sobre la de la consulta, así que el usuario necesita permiso para hacerlo. Si la conexión todavía no terminó de abrirse, `x` no hace nada. `Esc` sale del estudio y la deja corriendo; cerrar su pestaña la abandona sin cancelarla.
 
 **Fuera de alcance por ahora:** otros motores además de SQLite, PostgreSQL y MySQL, cambiar el motor de una conexión desde el estudio, schemas de PostgreSQL fuera de `public` en `Tablas` y recargar `Tablas` sin salir del estudio.
 

@@ -20,7 +20,7 @@ use crate::{
     sql::QueryResult,
     sql_form::{SqlConnForm, SqlFormTest},
     sql_grid::ResultGrid,
-    sql_studio::{SqlFocus, SqlPromptKind, SqlRow},
+    sql_studio::{SqlExitPrompt, SqlFocus, SqlPromptKind, SqlRow},
     strings::Strings,
     studio::{self, CellCol, EditorCursor, EditorTab, StudioPanel, StudioPrompt},
     text_editor::TextEditor,
@@ -90,8 +90,8 @@ pub fn render(frame: &mut Frame, app: &App) {
         )))
         .block(Block::default().borders(Borders::TOP))
     } else if app.sql.active {
-        let text = if app.sql.exit_prompt {
-            String::from("SQL  g guarda y sale · d descarta · Esc sigue editando")
+        let text = if let Some(asking) = app.sql.exit_prompt {
+            format!("SQL  {}", sql_exit_options(asking))
         } else if app.sql.form.is_some() {
             String::from(
                 "SQL  Tab/↑↓ campo · ←/→ opcion · Ctrl+T probar · Ctrl+R ver clave · Enter guarda · Esc cancela",
@@ -101,20 +101,20 @@ pub fn render(frame: &mut Frame, app: &App) {
         } else {
             match app.sql.focus {
                 SqlFocus::Tree => String::from(
-                    "SQL  j/k mover · Enter abrir/activar · c conexion · e editar · Shift+E entorno · n query · r renombrar · y duplicar · x borrar · Tab · Esc",
+                    "SQL  j/k mover · Enter abrir/activar · c conexion · e editar · Shift+E entorno · n query · r renombrar · y duplicar · x borrar · Shift+1..5 ancho · F2/F3 pestaña · Tab · Esc",
                 ),
-                SqlFocus::Query if !app.sql.query_input.suggestions.is_empty() => String::from(
+                SqlFocus::Query if !app.sql.tab().query_input.suggestions.is_empty() => String::from(
                     "SQL  Tab completa · ↑/↓ elegir · Esc cierra la lista · F5 ejecuta",
                 ),
                 SqlFocus::Query => String::from(
-                    "SQL  F5 ejecuta · Enter baja de linea · Ctrl+C copia todo · Ctrl+Z deshace · Ctrl+Espacio sugerencias · F4 agranda · Tab · Esc",
+                    "SQL  F5 ejecuta · Ctrl+T pestaña · F2/F3 cambia · Ctrl+W cierra · Ctrl+C copia · Ctrl+Z deshace · Ctrl+Esp sugiere · F4 · Tab · Esc",
                 ),
                 SqlFocus::Results => {
-                    if app.sql.in_flight.is_some() {
-                        String::from("SQL  x cancela la consulta · Esc cierra")
+                    if app.sql.tab().in_flight.is_some() {
+                        String::from("SQL  x cancela la consulta · F2/F3 pestaña · Ctrl+T nueva · Tab · Esc sale y sigue corriendo")
                     } else {
                         String::from(
-                            "SQL  y copia (Y con titulos) · v selecciona · V filas · Ctrl+A todo · Shift+0 pantalla completa · PgDn/PgUp paginas · F5 · Tab · Esc",
+                            "SQL  y copia (Y con titulos) · v selecciona · V filas · Ctrl+A todo · Shift+0 pantalla completa · PgDn/PgUp paginas · F5 · F2/F3 pestaña · Tab · Esc",
                         )
                     }
                 }
@@ -466,15 +466,20 @@ fn pending_cd_span(app: &App) -> Span<'static> {
     )
 }
 
+/// Width of the left panel at each Shift+1..5 level.
+fn nav_percentage(split_level: u8) -> u16 {
+    match split_level {
+        1 => 25,
+        2 => 30,
+        3 => 35,
+        4 => 40,
+        _ => 45,
+    }
+}
+
 fn split_body(width: u16, area: Rect, split_level: u8) -> Vec<Rect> {
     if width > 100 {
-        let nav_percentage = match split_level {
-            1 => 25,
-            2 => 30,
-            3 => 35,
-            4 => 40,
-            _ => 45,
-        };
+        let nav_percentage = nav_percentage(split_level);
         Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
@@ -1262,34 +1267,39 @@ fn studio_panes(area: Rect) -> StudioPanes {
 
 fn render_sql_studio(frame: &mut Frame, area: Rect, app: &App) {
     if app.sql.result_expanded && app.sql.focus == SqlFocus::Results {
+        let area = render_sql_tabs(frame, area, app);
         render_sql_results(frame, area, app);
         render_sql_popups(frame, app);
         return;
     }
     let columns = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(32), Constraint::Min(20)])
+        .constraints([
+            Constraint::Percentage(nav_percentage(app.sql.split_level)),
+            Constraint::Min(20),
+        ])
         .split(area);
 
     render_sql_tree(frame, columns[0], app);
+    let area = render_sql_tabs(frame, columns[1], app);
 
     // The query field grows with its text up to half the height, or takes
     // it all while it has the focus and F4 expanded it.
-    let editor = &app.sql.query_input;
-    let query_width = columns[1].width.saturating_sub(2) as usize;
+    let editor = &app.sql.tab().query_input;
+    let query_width = area.width.saturating_sub(2) as usize;
     let text_width = query_width.saturating_sub(editor.gutter()).max(1);
-    let most = (columns[1].height / 2).max(3);
+    let most = (area.height / 2).max(3);
     let query_height = (editor.rows(text_width).len() as u16 + 2).min(most);
     if app.sql.query_expanded && app.sql.focus == SqlFocus::Query {
-        render_sql_query_field(frame, columns[1], app);
-        render_sql_suggestions(frame, columns[1], app);
+        render_sql_query_field(frame, area, app);
+        render_sql_suggestions(frame, area, app);
         render_sql_popups(frame, app);
         return;
     }
     let right = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(query_height), Constraint::Min(3)])
-        .split(columns[1]);
+        .split(area);
 
     render_sql_query_field(frame, right[0], app);
     render_sql_results(frame, right[1], app);
@@ -1297,9 +1307,68 @@ fn render_sql_studio(frame: &mut Frame, area: Rect, app: &App) {
     render_sql_popups(frame, app);
 }
 
+/// The open queries, on a line of their own when there is more than one.
+/// Returns the area left under it.
+fn render_sql_tabs(frame: &mut Frame, area: Rect, app: &App) -> Rect {
+    let tabs = &app.sql.tabs;
+    if tabs.len() < 2 || area.height == 0 {
+        return area;
+    }
+    let labels: Vec<String> = tabs
+        .iter()
+        .enumerate()
+        .map(|(index, tab)| {
+            let mark = match &tab.in_flight {
+                Some(in_flight) => {
+                    let frame = in_flight.started.elapsed().as_millis() / 100;
+                    SPINNER[frame as usize % SPINNER.len()]
+                }
+                None if tab.is_dirty() => "*",
+                None => "",
+            };
+            format!(" {} {}{mark} ", index + 1, truncate(&tab.label(), 20))
+        })
+        .collect();
+    // The first ones go out of view when the current one does not fit.
+    let current = app.sql.current;
+    let mut first = 0;
+    while first < current {
+        let used: usize = labels[first..=current]
+            .iter()
+            .map(|label| label.chars().count() + 1)
+            .sum();
+        if used <= area.width as usize + 1 {
+            break;
+        }
+        first += 1;
+    }
+    let mut spans = Vec::new();
+    for (index, label) in labels.into_iter().enumerate().skip(first) {
+        let style = if index == current {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        spans.push(Span::styled(label, style));
+        spans.push(Span::raw(" "));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)),
+        Rect { height: 1, ..area },
+    );
+    Rect {
+        y: area.y + 1,
+        height: area.height - 1,
+        ..area
+    }
+}
+
 fn render_sql_popups(frame: &mut Frame, app: &App) {
-    if app.sql.exit_prompt {
-        render_sql_exit_popup(frame);
+    if let Some(asking) = app.sql.exit_prompt {
+        render_sql_exit_popup(frame, asking);
     } else if app.sql.form.is_some() {
         render_sql_form_popup(frame, app);
     } else if app.sql.prompt.is_some() {
@@ -1403,7 +1472,18 @@ fn render_sql_form_popup(frame: &mut Frame, app: &App) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-fn render_sql_exit_popup(frame: &mut Frame) {
+fn sql_exit_options(asking: SqlExitPrompt) -> &'static str {
+    match asking {
+        SqlExitPrompt::CloseTab => "g guarda y cierra · d descarta · Esc sigue editando",
+        SqlExitPrompt::Quit => "d sale de mdnav y las pierde · Esc vuelve a la query",
+    }
+}
+
+fn render_sql_exit_popup(frame: &mut Frame, asking: SqlExitPrompt) {
+    let what = match asking {
+        SqlExitPrompt::CloseTab => "La query tiene cambios sin guardar.",
+        SqlExitPrompt::Quit => "Hay queries sin guardar.",
+    };
     let area = frame.area();
     let width = 56.min(area.width.saturating_sub(4)).max(20);
     let height = 4.min(area.height.saturating_sub(2));
@@ -1422,7 +1502,7 @@ fn render_sql_exit_popup(frame: &mut Frame) {
     frame.render_widget(block, popup_area);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "Hay cambios sin guardar. g guarda y sale · d descarta · Esc sigue editando",
+            format!("{what} {}", sql_exit_options(asking)),
             Style::default().fg(Color::Yellow),
         )))
         .wrap(Wrap { trim: false }),
@@ -1461,8 +1541,8 @@ fn render_sql_tree(frame: &mut Frame, area: Rect, app: &App) {
                 SqlRow::Connection(ci) => {
                     let connection = &app.sql.connections[ci];
                     let marker = if connection.expanded { "▾" } else { "▸" };
-                    let active =
-                        app.sql.active_connection.as_deref() == Some(connection.path.as_path());
+                    let active = app.sql.tab().active_connection.as_deref()
+                        == Some(connection.path.as_path());
                     let suffix = if active { "  (activa)" } else { "" };
                     (
                         format!(
@@ -1845,6 +1925,7 @@ fn render_sql_query_field(frame: &mut Frame, area: Rect, app: &App) {
     let focused = app.sql.focus == SqlFocus::Query;
     let title = match app
         .sql
+        .tab()
         .active_connection
         .as_ref()
         .and_then(|path| app.sql.connections.iter().find(|c| &c.path == path))
@@ -1868,7 +1949,7 @@ fn render_sql_query_field(frame: &mut Frame, area: Rect, app: &App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    render_text_editor(frame, inner, &app.sql.query_input, focused);
+    render_text_editor(frame, inner, &app.sql.tab().query_input, focused);
 }
 
 /// The text with its line numbers and cursor, scrolled to keep the cursor
@@ -1924,7 +2005,7 @@ fn first_editor_row(cursor_row: usize, height: u16) -> usize {
 /// The suggestions, right under the name being typed (`area` is the query
 /// panel; they are drawn over the results).
 fn render_sql_suggestions(frame: &mut Frame, area: Rect, app: &App) {
-    let editor = &app.sql.query_input;
+    let editor = &app.sql.tab().query_input;
     if app.sql.focus != SqlFocus::Query || editor.suggestions.is_empty() {
         return;
     }
@@ -2060,7 +2141,7 @@ fn render_sql_results(frame: &mut Frame, area: Rect, app: &App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    if let Some(in_flight) = app.sql.in_flight.as_ref() {
+    if let Some(in_flight) = app.sql.tab().in_flight.as_ref() {
         let elapsed = in_flight.started.elapsed();
         let spinner = SPINNER[(elapsed.as_millis() / 100) as usize % SPINNER.len()];
         frame.render_widget(
@@ -2081,7 +2162,7 @@ fn render_sql_results(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    let Some(result) = app.sql.result.as_ref() else {
+    let Some(result) = app.sql.tab().result.as_ref() else {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 "Elegi una conexion, escribi una consulta y F5 para ejecutarla.",
@@ -2116,7 +2197,7 @@ fn render_sql_results(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    render_sql_table(frame, inner, result, &app.sql.grid, focused);
+    render_sql_table(frame, inner, result, &app.sql.tab().grid, focused);
 }
 
 /// One line for the bottom edge of a panel. Empty draws nothing.
@@ -2133,8 +2214,8 @@ fn status_title(status: &str) -> Line<'static> {
 
 /// Where the cursor is, for the bottom edge of the result.
 fn sql_result_position(app: &App) -> Line<'static> {
-    let grid = &app.sql.grid;
-    let Some(result) = app.sql.result.as_ref().filter(|r| !r.rows.is_empty()) else {
+    let grid = &app.sql.tab().grid;
+    let Some(result) = app.sql.tab().result.as_ref().filter(|r| !r.rows.is_empty()) else {
         return Line::default();
     };
     let text = if grid.is_selecting() {

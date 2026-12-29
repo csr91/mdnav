@@ -37,6 +37,7 @@ use ratatui::{backend::CrosstermBackend, Terminal};
 use crate::{
     app::{App, HttpSession},
     config::AppConfig,
+    sql_studio::SqlStudio,
 };
 
 fn main() -> Result<()> {
@@ -61,6 +62,7 @@ fn run_cli(docs_root: PathBuf) -> Result<()> {
     let mut resume_path: Option<PathBuf> = None;
     let mut current_root = docs_root;
     let mut http_session = HttpSession::default();
+    let mut sql = SqlStudio::default();
 
     loop {
         let mut terminal = setup_terminal()?;
@@ -70,6 +72,7 @@ fn run_cli(docs_root: PathBuf) -> Result<()> {
             config.clone(),
             resume_path.take(),
             std::mem::take(&mut http_session),
+            std::mem::take(&mut sql),
         );
         restore_terminal(&mut terminal)?;
         let mut app = result?;
@@ -78,9 +81,11 @@ fn run_cli(docs_root: PathBuf) -> Result<()> {
             current_root = app.root.clone();
             // The editor round-trip relaunches the app: carry over what changed
             // in this session (settings, recents, active environments) and the
-            // HTTP responses, including a request still on the wire.
+            // HTTP responses, including a request still on the wire, and the
+            // SQL tabs.
             config = app.config.clone();
             http_session = std::mem::take(&mut app.http.session);
+            sql = std::mem::take(&mut app.sql);
             open_in_editor(&path, &app.config.editor)?;
             resume_path = Some(path);
             continue;
@@ -297,9 +302,11 @@ fn run(
     config: AppConfig,
     resume_path: Option<PathBuf>,
     http_session: HttpSession,
+    sql: SqlStudio,
 ) -> Result<App> {
     let mut app = App::new(docs_root, config)?;
     app.http.session = http_session;
+    app.sql = sql;
 
     if let Some(path) = resume_path {
         app.restore_path_focus(&path)?;
