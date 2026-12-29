@@ -25,7 +25,7 @@ use crate::{
     notes::{self, Notes, NotesOutcome},
     postman, sql,
     sql_form::{SqlConnForm, SqlFormMode, SqlFormTest},
-    sql_studio::{self, SqlFocus, SqlPrompt, SqlPromptKind, SqlRow, SqlStudio},
+    sql_studio::{self, SqlExitPrompt, SqlFocus, SqlPrompt, SqlPromptKind, SqlRow, SqlStudio},
     studio::{self, StudioPanel, StudioPrompt},
     text_editor::{is_ctrl, EditorKey},
 };
@@ -455,13 +455,14 @@ impl App {
     pub fn handle_paste(&mut self, text: &str) -> Result<()> {
         let mut text = text.replace("\r\n", "\n").replace('\r', "\n");
         if self.overlay == Overlay::None && !self.studio.active && self.sql.active {
-            let asking =
-                self.sql.exit_prompt || self.sql.form.is_some() || self.sql.prompt.is_some();
+            let asking = self.sql.exit_prompt.is_some()
+                || self.sql.form.is_some()
+                || self.sql.prompt.is_some();
             if asking {
                 // One-line fields: a line break must not submit them.
                 text.retain(|c| c != '\n');
             } else if self.sql.focus == SqlFocus::Query {
-                self.sql.query_input.paste(&text);
+                self.sql.tab_mut().query_input.paste(&text);
                 return Ok(());
             } else {
                 // Here every letter is a command, and some delete things.
@@ -1341,7 +1342,7 @@ impl App {
         };
 
         if self.pending_cd.as_ref() == Some(&dir) {
-            self.running = false;
+            self.quit();
             return;
         }
 
@@ -2611,7 +2612,7 @@ impl App {
         match name {
             "q" => {
                 self.overlay = Overlay::None;
-                self.running = false;
+                self.quit();
             }
             "recent" => self.open_recent_files(),
             "files" => self.open_search(),
@@ -3410,19 +3411,16 @@ Elegi un environment con e en el estudio, o con :@http env.",
     fn open_sql_studio(&mut self) -> Result<()> {
         let dir = sql_studio::connections_dir(&self.config.sql_connections_dir)?;
         let connections = sql_studio::ensure_library(&dir)?;
+        let reopened = self.sql.connections_root.as_ref() == Some(&dir);
+        self.sql.connections = if reopened {
+            sql_studio::refresh(&dir, &self.sql.connections)
+        } else {
+            connections
+        };
         self.sql.connections_root = Some(dir);
-        self.sql.connections = connections;
+        self.sql.clamp_cursor();
+        self.sql.reload_unchanged_tabs();
         self.sql.active = true;
-        self.sql.focus = SqlFocus::Tree;
-        self.sql.cursor = 0;
-        self.sql.active_connection = None;
-        self.sql.loaded_query = None;
-        self.sql.loaded_query_snapshot = String::new();
-        self.sql.query_input.clear();
-        self.sql.result = None;
-        self.sql.last_run_query.clear();
-        self.sql.last_run_db_path.clear();
-        self.sql.grid.reset();
         self.activate_sole_sql_environments()?;
         self.status = String::from("Estudio SQL");
         Ok(())
@@ -3479,14 +3477,17 @@ Elegi un environment con e en el estudio, o con :@http env.",
     }
 
     fn handle_sql_key(&mut self, key: KeyEvent) -> Result<()> {
-        if self.sql.exit_prompt {
-            return self.handle_sql_exit_prompt_key(key);
+        if let Some(asking) = self.sql.exit_prompt {
+            return self.handle_sql_exit_prompt_key(asking, key);
         }
         if self.sql.form.is_some() {
             return self.handle_sql_form_key(key);
         }
         if self.sql.prompt.is_some() {
             return self.handle_sql_prompt_key(key);
+        }
+        if self.handle_sql_tab_key(key) {
+            return Ok(());
         }
         match self.sql.focus {
             SqlFocus::Tree => self.handle_sql_tree_key(key),
@@ -3498,48 +3499,102 @@ Elegi un environment con e en el estudio, o con :@http env.",
         }
     }
 
-    /// Closes the studio, but asks first if the query editor has text that
-    /// has not been saved or run since the last edit.
-    fn try_close_sql(&mut self) {
-        if self.sql.is_query_dirty() {
-            self.sql.exit_prompt = true;
-            self.status = String::from(
-                "Cambios sin guardar. g guarda y sale · d descarta · Esc sigue editando",
-            );
+    /// The keys that work on any panel: those of the tabs and, where they
+    /// do not type, Shift+1..5. Returns whether the key was one of them.
+    fn handle_sql_tab_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = is_ctrl(&key);
+        match key.code {
+            KeyCode::Char('t') if ctrl => {
+                self.sql.new_tab();
+                self.sql.focus = SqlFocus::Query;
+                self.status = String::from("Pestaña nueva");
+            }
+            KeyCode::Char('w') if ctrl => self.try_close_sql_tab(),
+            KeyCode::F(2) | KeyCode::F(3) => {
+                self.sql.cycle_tab(key.code == KeyCode::F(3));
+                self.status.clear();
+            }
+            KeyCode::Char(c) if !ctrl && self.sql.focus != SqlFocus::Query => {
+                // Spanish keyboards have other symbols on Shift+2 and 3.
+                let level = match c {
+                    '!' => 1,
+                    '@' | '"' => 2,
+                    '#' | '·' => 3,
+                    '$' => 4,
+                    '%' => 5,
+                    _ => return false,
+                };
+                self.sql.split_level = level;
+                self.status = format!("Separacion ajustada: {level}");
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Closes the studio. The tabs stay for when it is opened again.
+    fn close_sql(&mut self) {
+        self.sql.close();
+        self.status = String::from("SQL cerrado");
+    }
+
+    /// Closes the current tab, but asks first if it has text that has not
+    /// been saved or run since the last edit.
+    fn try_close_sql_tab(&mut self) {
+        if self.sql.tab().is_dirty() {
+            self.sql.tab_mut().query_input.close_suggestions();
+            self.sql.exit_prompt = Some(SqlExitPrompt::CloseTab);
         } else {
-            self.sql.close();
-            self.status = String::from("SQL cerrado");
+            self.sql.close_tab(self.sql.current);
+            self.status = String::from("Pestaña cerrada");
         }
     }
 
-    fn handle_sql_exit_prompt_key(&mut self, key: KeyEvent) -> Result<()> {
-        match key.code {
-            KeyCode::Char('g' | 'G') => {
-                if let Some(loaded) = self.sql.loaded_query.clone() {
-                    if let Err(err) = sql_studio::write_query(&loaded, self.sql.query_input.text())
-                    {
-                        self.sql.exit_prompt = false;
+    /// Exits mdnav, unless that would lose unsaved queries: then it shows
+    /// the first one and asks.
+    fn quit(&mut self) {
+        let Some(index) = self.sql.tabs.iter().position(|tab| tab.is_dirty()) else {
+            self.running = false;
+            return;
+        };
+        self.sql.reload_unchanged_tabs();
+        self.sql.active = true;
+        self.sql.current = index;
+        self.sql.focus = SqlFocus::Query;
+        self.sql.exit_prompt = Some(SqlExitPrompt::Quit);
+        self.status.clear();
+    }
+
+    fn handle_sql_exit_prompt_key(&mut self, asking: SqlExitPrompt, key: KeyEvent) -> Result<()> {
+        match (asking, key.code) {
+            (SqlExitPrompt::CloseTab, KeyCode::Char('g' | 'G')) => {
+                self.sql.exit_prompt = None;
+                let tab = self.sql.tab();
+                if let Some(loaded) = tab.loaded_query.as_ref() {
+                    if let Err(err) = sql_studio::write_query(loaded, tab.query_input.text()) {
                         self.status = format!("No se pudo guardar la query: {err}");
                         return Ok(());
                     }
-                    self.sql.loaded_query_snapshot = self.sql.query_input.text().to_string();
-                    self.sql.exit_prompt = false;
-                    self.sql.close();
+                    self.sql.close_tab(self.sql.current);
                     self.status = String::from("Cambios guardados");
                 } else {
                     // Ad-hoc text with nothing backing it on disk: ask for a
                     // name instead of silently dropping it.
-                    self.sql.exit_prompt = false;
-                    self.start_new_sql_query();
+                    let connection = self.sql.active_index();
+                    let dir = connection.map(|ci| self.sql.connections[ci].path.clone());
+                    self.ask_sql_query_name(dir, true);
                 }
             }
-            KeyCode::Char('d' | 'D') => {
-                self.sql.exit_prompt = false;
-                self.sql.close();
+            (SqlExitPrompt::CloseTab, KeyCode::Char('d' | 'D')) => {
+                self.sql.exit_prompt = None;
+                self.sql.close_tab(self.sql.current);
                 self.status = String::from("Cambios descartados");
             }
-            KeyCode::Esc => {
-                self.sql.exit_prompt = false;
+            (SqlExitPrompt::Quit, KeyCode::Char('d' | 'D')) => self.running = false,
+            (_, KeyCode::Esc) => {
+                self.sql.exit_prompt = None;
+                // Shift+G asks twice: do not leave it half way.
+                self.pending_cd = None;
                 self.status = String::from("Seguis editando");
             }
             _ => {}
@@ -3549,7 +3604,7 @@ Elegi un environment con e en el estudio, o con :@http env.",
 
     fn handle_sql_tree_key(&mut self, key: KeyEvent) -> Result<()> {
         match key.code {
-            KeyCode::Esc => self.try_close_sql(),
+            KeyCode::Esc => self.close_sql(),
             KeyCode::Tab => self.sql.cycle_focus(),
             KeyCode::BackTab => self.sql.cycle_focus_back(),
             KeyCode::Up | KeyCode::Char('k') => self.sql.move_cursor(-1),
@@ -3569,32 +3624,32 @@ Elegi un environment con e en el estudio, o con :@http env.",
 
     fn handle_sql_query_key(&mut self, key: KeyEvent) -> Result<()> {
         let ctrl = is_ctrl(&key);
-        if !self.sql.query_input.suggestions.is_empty() {
+        if !self.sql.tab().query_input.suggestions.is_empty() {
             match key.code {
                 KeyCode::Up => {
-                    self.sql.query_input.move_selection(-1);
+                    self.sql.tab_mut().query_input.move_selection(-1);
                     return Ok(());
                 }
                 KeyCode::Down => {
-                    self.sql.query_input.move_selection(1);
+                    self.sql.tab_mut().query_input.move_selection(1);
                     return Ok(());
                 }
                 KeyCode::Tab => {
-                    if self.sql.query_input.accept() {
+                    if self.sql.tab_mut().query_input.accept() {
                         self.sql.suggest(false);
                     }
                     return Ok(());
                 }
                 KeyCode::Esc => {
-                    self.sql.query_input.close_suggestions();
+                    self.sql.tab_mut().query_input.close_suggestions();
                     return Ok(());
                 }
                 // Anything else moves on; typing asks for them again below.
-                _ => self.sql.query_input.close_suggestions(),
+                _ => self.sql.tab_mut().query_input.close_suggestions(),
             }
         }
         match key.code {
-            KeyCode::Esc => self.try_close_sql(),
+            KeyCode::Esc => self.close_sql(),
             KeyCode::Tab => self.sql.cycle_focus(),
             KeyCode::BackTab => self.sql.cycle_focus_back(),
             KeyCode::F(5) => self.run_sql_query(),
@@ -3605,7 +3660,7 @@ Elegi un environment con e en el estudio, o con :@http env.",
             }
             KeyCode::Char('c') if ctrl => self.copy_sql_query(),
             _ => {
-                let changed = self.sql.query_input.handle_key(key) == EditorKey::Changed;
+                let changed = self.sql.tab_mut().query_input.handle_key(key) == EditorKey::Changed;
                 let typed = matches!(key.code, KeyCode::Char(_)) && !ctrl;
                 if changed && (typed || key.code == KeyCode::Backspace) {
                     self.load_sql_tables_for_suggestions();
@@ -3617,7 +3672,7 @@ Elegi un environment con e en el estudio, o con :@http env.",
     }
 
     fn copy_sql_query(&mut self) {
-        let query = self.sql.query_input.text();
+        let query = self.sql.tab().query_input.text();
         self.status = String::from(if query.trim().is_empty() {
             "No hay query para copiar"
         } else if clipboard::set(query, false) {
@@ -3655,10 +3710,11 @@ Elegi un environment con e en el estudio, o con :@http env.",
     /// Moving, selecting and copying in the result. Returns whether the
     /// key was one of those.
     fn handle_sql_grid_key(&mut self, key: KeyEvent) -> bool {
-        let Some(result) = self.sql.result.as_ref() else {
+        let tab = self.sql.tab_mut();
+        let Some(result) = tab.result.as_ref() else {
             return false;
         };
-        let grid = &mut self.sql.grid;
+        let grid = &mut tab.grid;
         let ctrl = is_ctrl(&key);
         let copy = match key.code {
             KeyCode::Char('y') => Some(false),
@@ -3711,10 +3767,12 @@ Elegi un environment con e en el estudio, o con :@http env.",
     }
 
     fn handle_sql_results_key(&mut self, key: KeyEvent) {
-        if self.sql.in_flight.is_some() {
+        if self.sql.tab().in_flight.is_some() {
             match key.code {
-                KeyCode::Esc => self.try_close_sql(),
+                KeyCode::Esc => self.close_sql(),
                 KeyCode::Char('x') => self.cancel_sql_query(),
+                KeyCode::Tab => self.sql.cycle_focus(),
+                KeyCode::BackTab => self.sql.cycle_focus_back(),
                 _ => {}
             }
             return;
@@ -3724,7 +3782,7 @@ Elegi un environment con e en el estudio, o con :@http env.",
         }
         match key.code {
             KeyCode::F(5) => self.run_sql_query(),
-            KeyCode::Esc => self.try_close_sql(),
+            KeyCode::Esc => self.close_sql(),
             KeyCode::Tab => self.sql.cycle_focus(),
             KeyCode::BackTab => self.sql.cycle_focus_back(),
             // Shift+0 is `=` on Spanish keyboards.
@@ -3734,17 +3792,30 @@ Elegi un environment con e en el estudio, o con :@http env.",
             KeyCode::PageDown => {
                 if self
                     .sql
+                    .tab()
                     .result
                     .as_ref()
                     .is_some_and(|result| result.has_more)
                 {
-                    let next =
-                        self.sql.result.as_ref().map(|r| r.offset).unwrap_or(0) + sql::PAGE_SIZE;
+                    let next = self
+                        .sql
+                        .tab()
+                        .result
+                        .as_ref()
+                        .map(|r| r.offset)
+                        .unwrap_or(0)
+                        + sql::PAGE_SIZE;
                     self.fetch_sql_page(next);
                 }
             }
             KeyCode::PageUp => {
-                let current = self.sql.result.as_ref().map(|r| r.offset).unwrap_or(0);
+                let current = self
+                    .sql
+                    .tab()
+                    .result
+                    .as_ref()
+                    .map(|r| r.offset)
+                    .unwrap_or(0);
                 if current > 0 {
                     self.fetch_sql_page(current.saturating_sub(sql::PAGE_SIZE));
                 }
@@ -3754,23 +3825,23 @@ Elegi un environment con e en el estudio, o con :@http env.",
     }
 
     fn cancel_sql_query(&mut self) {
-        if let Some(in_flight) = self.sql.in_flight.as_ref() {
+        if let Some(in_flight) = self.sql.tab().in_flight.as_ref() {
             in_flight.cancel();
             self.status = String::from("Cancelando consulta...");
         }
     }
 
     fn fetch_sql_page(&mut self, offset: usize) {
-        if self.sql.in_flight.is_some() || self.sql.last_run_query.is_empty() {
+        if self.sql.tab().in_flight.is_some() || self.sql.tab().last_run_query.is_empty() {
             return;
         }
         self.status = format!("Cargando desde la fila {}...", offset + 1);
-        self.sql.in_flight = Some(sql::spawn_query(
-            self.sql.last_run_engine,
-            self.sql.last_run_db_path.clone(),
-            self.sql.last_run_query.clone(),
+        self.sql.tab_mut().in_flight = Some(sql::spawn_query(
+            self.sql.tab().last_run_engine,
+            self.sql.tab().last_run_db_path.clone(),
+            self.sql.tab().last_run_query.clone(),
             offset,
-            self.sql.last_run_read_only,
+            self.sql.tab().last_run_read_only,
         ));
     }
 
@@ -3778,14 +3849,14 @@ Elegi un environment con e en el estudio, o con :@http env.",
         match self.sql.selected_row() {
             Some(SqlRow::Connection(ci)) => {
                 self.sql.toggle_expanded(ci);
-                self.sql.active_connection = Some(self.sql.connections[ci].path.clone());
+                self.sql.tab_mut().active_connection = Some(self.sql.connections[ci].path.clone());
                 self.status = format!("Conexion activa: {}", self.sql.connections[ci].name);
             }
             Some(SqlRow::Environment(ci, ei)) => {
                 let connection = &self.sql.connections[ci];
                 let env_name = connection.environments[ei].name.clone();
                 let key = studio::collection_env_key(&connection.path);
-                self.sql.active_connection = Some(connection.path.clone());
+                self.sql.tab_mut().active_connection = Some(connection.path.clone());
                 self.config.sql_environments.insert(key, env_name.clone());
                 self.config.save()?;
                 self.status = format!("Entorno activo: {env_name}");
@@ -3841,13 +3912,19 @@ Elegi un environment con e en el estudio, o con :@http env.",
         self.sql.schema_in_flight = Some((ci, sql::spawn_schema(engine, value)));
     }
 
+    /// Goes to the tab that has the query open, or opens it in one.
     fn open_sql_query(&mut self, path: PathBuf) -> Result<()> {
+        if let Some(index) = self.sql.tab_of(&path) {
+            self.sql.current = index;
+            self.sql.focus = SqlFocus::Query;
+            self.status.clear();
+            return Ok(());
+        }
         match sql_studio::read_query(&path) {
             Ok(contents) => {
-                self.sql.loaded_query_snapshot = contents.clone();
-                self.sql.query_input.set(contents);
-                self.sql.loaded_query = Some(path.clone());
+                self.sql.load_in_tab(path.clone(), contents);
                 self.sql.focus_query(&path);
+                self.sql.use_connection_of(&path);
                 self.sql.focus = SqlFocus::Query;
                 self.status = String::from("Query cargada");
             }
@@ -3857,12 +3934,21 @@ Elegi un environment con e en el estudio, o con :@http env.",
     }
 
     fn start_new_sql_query(&mut self) {
-        let Some(connection_dir) = self.sql.selected_connection_dir() else {
+        self.ask_sql_query_name(None, false);
+    }
+
+    /// Asks for the name to save the current tab under, in `connection` or
+    /// else in the one under the tree cursor.
+    fn ask_sql_query_name(&mut self, connection: Option<PathBuf>, close_tab: bool) {
+        let Some(connection_dir) = connection.or_else(|| self.sql.selected_connection_dir()) else {
             self.status = String::from("Primero crea una conexion con c");
             return;
         };
         self.open_sql_prompt(
-            SqlPromptKind::NewQueryName { connection_dir },
+            SqlPromptKind::NewQueryName {
+                connection_dir,
+                close_tab,
+            },
             "Nombre de la query nueva",
         );
     }
@@ -4206,17 +4292,7 @@ Elegi un environment con e en el estudio, o con :@http env.",
                 let new_name = input.trim().to_string();
                 match sql_studio::rename_connection(&path, &new_name) {
                     Ok(new_path) => {
-                        if self.sql.active_connection.as_deref() == Some(path.as_path()) {
-                            self.sql.active_connection = Some(new_path.clone());
-                        }
-                        if self
-                            .sql
-                            .loaded_query
-                            .as_deref()
-                            .is_some_and(|q| q.starts_with(&path))
-                        {
-                            self.sql.loaded_query = None;
-                        }
+                        self.sql.connection_moved(&path, &new_path);
                         let old_key = studio::collection_env_key(&path);
                         if let Some(env_name) = self.config.sql_environments.remove(&old_key) {
                             let new_key = studio::collection_env_key(&new_path);
@@ -4234,8 +4310,8 @@ Elegi un environment con e en el estudio, o con :@http env.",
                 let new_name = input.trim().to_string();
                 match sql_studio::rename_query(&path, &new_name) {
                     Ok(new_path) => {
-                        if self.sql.loaded_query.as_deref() == Some(path.as_path()) {
-                            self.sql.loaded_query = Some(new_path.clone());
+                        if let Some(index) = self.sql.tab_of(&path) {
+                            self.sql.tabs[index].loaded_query = Some(new_path.clone());
                         }
                         self.refresh_sql_library();
                         self.sql.focus_query(&new_path);
@@ -4244,18 +4320,27 @@ Elegi un environment con e en el estudio, o con :@http env.",
                     Err(err) => self.status = format!("No se pudo renombrar: {err}"),
                 }
             }
-            SqlPromptKind::NewQueryName { connection_dir } => {
+            SqlPromptKind::NewQueryName {
+                connection_dir,
+                close_tab,
+            } => {
                 let name = input.trim().to_string();
                 if name.is_empty() {
                     self.status = String::from("Hace falta un nombre");
                     return Ok(());
                 }
-                let contents = self.sql.query_input.text().to_string();
+                let contents = self.sql.tab().query_input.text().to_string();
                 match sql_studio::create_query(&connection_dir, &name, &contents) {
                     Ok(path) => {
                         self.refresh_sql_library();
                         self.sql.focus_query(&path);
-                        self.sql.loaded_query = Some(path);
+                        self.sql.use_connection_of(&path);
+                        let tab = self.sql.tab_mut();
+                        tab.loaded_query = Some(path);
+                        tab.loaded_query_snapshot = contents;
+                        if close_tab {
+                            self.sql.close_tab(self.sql.current);
+                        }
                         self.status = format!("Query \"{name}\" creada");
                     }
                     Err(err) => self.status = format!("No se pudo crear la query: {err}"),
@@ -4285,17 +4370,7 @@ Elegi un environment con e en el estudio, o con :@http env.",
             SqlPromptKind::ConfirmDeleteConnection { path, label } => {
                 match sql_studio::delete_connection(&path) {
                     Ok(()) => {
-                        if self.sql.active_connection.as_deref() == Some(path.as_path()) {
-                            self.sql.active_connection = None;
-                        }
-                        if self
-                            .sql
-                            .loaded_query
-                            .as_deref()
-                            .is_some_and(|q| q.starts_with(&path))
-                        {
-                            self.sql.loaded_query = None;
-                        }
+                        self.sql.connection_deleted(&path);
                         let key = studio::collection_env_key(&path);
                         if self.config.sql_environments.remove(&key).is_some() {
                             self.config.save()?;
@@ -4309,10 +4384,8 @@ Elegi un environment con e en el estudio, o con :@http env.",
             SqlPromptKind::ConfirmDeleteQuery { path, label } => {
                 match sql_studio::delete_query(&path) {
                     Ok(()) => {
-                        if self.sql.loaded_query.as_deref() == Some(path.as_path()) {
-                            self.sql.loaded_query = None;
-                            self.sql.query_input.clear();
-                            self.sql.loaded_query_snapshot = String::new();
+                        if let Some(index) = self.sql.tab_of(&path) {
+                            self.sql.close_tab(index);
                         }
                         self.refresh_sql_library();
                         self.status = format!("Borrada {label}");
@@ -4343,11 +4416,11 @@ Elegi un environment con e en el estudio, o con :@http env.",
     }
 
     fn run_sql_query(&mut self) {
-        if self.sql.in_flight.is_some() {
+        if self.sql.tab().in_flight.is_some() {
             self.status = String::from("Ya hay una consulta SQL en curso");
             return;
         }
-        let Some(connection_path) = self.sql.active_connection.clone() else {
+        let Some(connection_path) = self.sql.tab().active_connection.clone() else {
             self.status = String::from("Elegi una conexion en el arbol (Enter)");
             return;
         };
@@ -4370,25 +4443,26 @@ Elegi un environment con e en el estudio, o con :@http env.",
             .environments
             .iter()
             .any(|entry| entry.name == env_name && entry.read_only);
-        let query = self.sql.query_input.text().trim().to_string();
+        let query = self.sql.tab().query_input.text().trim().to_string();
         if query.is_empty() {
             self.status = String::from("Escribi una consulta SQL");
             return;
         }
-        if let Some(loaded) = self.sql.loaded_query.clone() {
-            if let Err(err) = sql_studio::write_query(&loaded, self.sql.query_input.text()) {
+        if let Some(loaded) = self.sql.tab().loaded_query.clone() {
+            if let Err(err) = sql_studio::write_query(&loaded, self.sql.tab().query_input.text()) {
                 self.status = format!("No se pudo guardar la query: {err}");
                 return;
             }
         }
-        self.sql.loaded_query_snapshot = self.sql.query_input.text().to_string();
-        self.sql.last_run_engine = engine;
-        self.sql.last_run_query = query.clone();
-        self.sql.last_run_db_path = conn_value.clone();
-        self.sql.last_run_read_only = read_only;
+        self.sql.tab_mut().loaded_query_snapshot = self.sql.tab().query_input.text().to_string();
+        self.sql.tab_mut().last_run_engine = engine;
+        self.sql.tab_mut().last_run_query = query.clone();
+        self.sql.tab_mut().last_run_db_path = conn_value.clone();
+        self.sql.tab_mut().last_run_read_only = read_only;
         let shown = query.split_whitespace().collect::<Vec<_>>().join(" ");
         self.status = format!("Ejecutando en [{env_name}]: {shown}");
-        self.sql.in_flight = Some(sql::spawn_query(engine, conn_value, query, 0, read_only));
+        self.sql.tab_mut().in_flight =
+            Some(sql::spawn_query(engine, conn_value, query, 0, read_only));
         self.sql.focus = SqlFocus::Results;
     }
 
@@ -4407,7 +4481,7 @@ Elegi un environment con e en el estudio, o con :@http env.",
     }
 
     pub fn sql_busy(&self) -> bool {
-        self.sql.in_flight.is_some()
+        self.sql.tabs.iter().any(|tab| tab.in_flight.is_some())
             || self.sql.schema_in_flight.is_some()
             || self
                 .sql
@@ -4421,40 +4495,20 @@ Elegi un environment con e en el estudio, o con :@http env.",
     pub fn poll_sql(&mut self) {
         self.poll_sql_schema();
         self.poll_sql_form_test();
-        let Some(in_flight) = self.sql.in_flight.as_ref() else {
-            return;
-        };
-        let Some(result) = in_flight.try_finish() else {
-            return;
-        };
-        self.sql.in_flight = None;
-        self.status = match (&result.error, result.rows_affected) {
-            (Some(err), _) => format!("Error SQL: {err}"),
-            (None, Some(affected)) => {
-                format!(
-                    "{affected} fila(s) afectada(s) · {}",
-                    http::format_elapsed(result.elapsed)
-                )
+        for index in 0..self.sql.tabs.len() {
+            let tab = &mut self.sql.tabs[index];
+            let Some(result) = tab.in_flight.as_ref().and_then(sql::InFlight::try_finish) else {
+                continue;
+            };
+            tab.in_flight = None;
+            // The status speaks of what is on screen.
+            if self.sql.active && index == self.sql.current {
+                self.status = sql_result_status(&result);
             }
-            (None, None) if result.rows.is_empty() && result.offset == 0 => {
-                format!("Sin filas · {}", http::format_elapsed(result.elapsed))
-            }
-            (None, None) => {
-                let start = result.offset + 1;
-                let end = result.offset + result.rows.len();
-                let more = if result.has_more {
-                    " · PageDown para mas"
-                } else {
-                    ""
-                };
-                format!(
-                    "Filas {start}-{end}{more} · {}",
-                    http::format_elapsed(result.elapsed)
-                )
-            }
-        };
-        self.sql.grid.reset();
-        self.sql.result = Some(result);
+            let tab = &mut self.sql.tabs[index];
+            tab.grid.reset();
+            tab.result = Some(result);
+        }
     }
 
     /// Collects the form's "probar conexion" result once its worker is done.
@@ -6600,6 +6654,34 @@ Elegi un environment con e en el estudio, o con :@http env.",
         self.file_op_source = None;
         self.overlay = Overlay::None;
         self.status = String::from(status);
+    }
+}
+
+fn sql_result_status(result: &sql::QueryResult) -> String {
+    match (&result.error, result.rows_affected) {
+        (Some(err), _) => format!("Error SQL: {err}"),
+        (None, Some(affected)) => {
+            format!(
+                "{affected} fila(s) afectada(s) · {}",
+                http::format_elapsed(result.elapsed)
+            )
+        }
+        (None, None) if result.rows.is_empty() && result.offset == 0 => {
+            format!("Sin filas · {}", http::format_elapsed(result.elapsed))
+        }
+        (None, None) => {
+            let start = result.offset + 1;
+            let end = result.offset + result.rows.len();
+            let more = if result.has_more {
+                " · PageDown para mas"
+            } else {
+                ""
+            };
+            format!(
+                "Filas {start}-{end}{more} · {}",
+                http::format_elapsed(result.elapsed)
+            )
+        }
     }
 }
 

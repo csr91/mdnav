@@ -52,10 +52,6 @@ impl QueryEditor {
         self.close_suggestions();
     }
 
-    pub fn clear(&mut self) {
-        self.set(String::new());
-    }
-
     pub fn paste(&mut self, text: &str) {
         self.editor.paste(text);
         self.close_suggestions();

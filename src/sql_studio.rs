@@ -147,6 +147,8 @@ pub enum SqlPromptKind {
     },
     NewQueryName {
         connection_dir: PathBuf,
+        /// Saving was the way to close the tab: do it once it has a name.
+        close_tab: bool,
     },
     RenameEnvironment {
         connection_dir: PathBuf,
@@ -173,20 +175,16 @@ pub struct SqlPrompt {
     pub input: String,
 }
 
-pub struct SqlStudio {
-    pub active: bool,
-    pub focus: SqlFocus,
-    pub connections_root: Option<PathBuf>,
-    pub connections: Vec<SqlConnection>,
-    pub cursor: usize,
+/// One query open in the studio, with everything that belongs to it: where
+/// it runs, the query on the wire and its last result.
+#[derive(Default)]
+pub struct SqlTab {
     pub active_connection: Option<PathBuf>,
     pub loaded_query: Option<PathBuf>,
     /// The query text as last loaded, saved or run. Compared against
-    /// `query_input` to decide whether leaving would lose work.
+    /// `query_input` to decide whether closing would lose work.
     pub loaded_query_snapshot: String,
     pub query_input: QueryEditor,
-    /// While the query has the focus it takes the results' space too (F4).
-    pub query_expanded: bool,
     pub in_flight: Option<InFlight>,
     pub result: Option<QueryResult>,
     /// The engine, query text and connection value the current/last page
@@ -197,15 +195,65 @@ pub struct SqlStudio {
     pub last_run_db_path: String,
     pub last_run_read_only: bool,
     pub grid: ResultGrid,
+}
+
+impl SqlTab {
+    /// True when the query editor holds text that neither matches the
+    /// loaded/saved file nor has just been run: closing would lose it.
+    pub fn is_dirty(&self) -> bool {
+        let text = self.query_input.text();
+        !text.trim().is_empty() && text != self.loaded_query_snapshot
+    }
+
+    /// Nothing in it worth keeping: opening a query can take its place.
+    fn is_blank(&self) -> bool {
+        self.loaded_query.is_none()
+            && self.in_flight.is_none()
+            && self.query_input.text().trim().is_empty()
+    }
+
+    /// The name of its file, or else how its text starts.
+    pub fn label(&self) -> String {
+        let name = self.loaded_query.as_ref().and_then(|path| path.file_stem());
+        if let Some(name) = name {
+            return name.to_string_lossy().into_owned();
+        }
+        let mut lines = self.query_input.text().lines().map(str::trim);
+        match lines.find(|line| !line.is_empty()) {
+            Some(line) => line.replace('\t', " "),
+            None => String::from("nueva"),
+        }
+    }
+}
+
+/// What the save-or-discard prompt is holding back.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SqlExitPrompt {
+    CloseTab,
+    /// Leaving mdnav, which is when the tabs are lost.
+    Quit,
+}
+
+pub struct SqlStudio {
+    pub active: bool,
+    pub focus: SqlFocus,
+    pub connections_root: Option<PathBuf>,
+    pub connections: Vec<SqlConnection>,
+    pub cursor: usize,
+    /// Never empty. They outlive closing the studio, until mdnav exits.
+    pub tabs: Vec<SqlTab>,
+    pub current: usize,
+    /// Width of the tree, 1 to 5 (Shift+1..5).
+    pub split_level: u8,
+    /// While the query has the focus it takes the results' space too (F4).
+    pub query_expanded: bool,
     /// While the result has the focus it takes the whole screen (Shift+0).
     pub result_expanded: bool,
     pub prompt: Option<SqlPrompt>,
     /// The connection form (new connection, new environment or edit), when
     /// open. Takes every key until it is saved or cancelled.
     pub form: Option<SqlConnForm>,
-    /// Showing the g/d/Esc save-or-discard prompt because the query editor
-    /// has unsaved text and the user tried to leave.
-    pub exit_prompt: bool,
+    pub exit_prompt: Option<SqlExitPrompt>,
     /// Which connection (by index) is loading its table list, if any.
     pub schema_in_flight: Option<(usize, SchemaInFlight)>,
 }
@@ -218,59 +266,169 @@ impl Default for SqlStudio {
             connections_root: None,
             connections: Vec::new(),
             cursor: 0,
-            active_connection: None,
-            loaded_query: None,
-            loaded_query_snapshot: String::new(),
-            query_input: QueryEditor::default(),
+            tabs: vec![SqlTab::default()],
+            current: 0,
+            split_level: 2,
             query_expanded: false,
-            in_flight: None,
-            result: None,
-            last_run_engine: Engine::default(),
-            last_run_query: String::new(),
-            last_run_db_path: String::new(),
-            last_run_read_only: false,
-            grid: ResultGrid::default(),
             result_expanded: false,
             prompt: None,
             form: None,
-            exit_prompt: false,
+            exit_prompt: None,
             schema_in_flight: None,
         }
     }
 }
 
 impl SqlStudio {
-    /// Dropping `in_flight` abandons any query on the wire: the worker
-    /// thread finishes on its own and its result is discarded.
+    /// Hides the studio. The tabs stay as they are, running queries
+    /// included; the table lists are dropped so reopening reloads them.
     pub fn close(&mut self) {
         self.active = false;
-        self.in_flight = None;
         self.schema_in_flight = None;
         self.prompt = None;
         self.form = None;
-        self.exit_prompt = false;
+        self.exit_prompt = None;
+        self.tab_mut().query_input.close_suggestions();
+        let row = self.selected_row().map(|row| match row {
+            SqlRow::Schema(ci, _) | SqlRow::Table(ci, _) | SqlRow::Column(ci, ..) => {
+                SqlRow::TablesGroup(ci)
+            }
+            row => row,
+        });
+        for connection in &mut self.connections {
+            connection.tables = None;
+            connection.tables_error = None;
+            connection.tables_expanded = false;
+        }
+        self.cursor = row.and_then(|row| self.row_index(row)).unwrap_or(0);
     }
 
-    /// True when the query editor holds text that neither matches the
-    /// loaded/saved file nor has just been run — leaving now would lose it.
-    pub fn is_query_dirty(&self) -> bool {
-        let text = self.query_input.text();
-        !text.trim().is_empty() && text != self.loaded_query_snapshot
+    pub fn tab(&self) -> &SqlTab {
+        &self.tabs[self.current]
     }
 
-    /// The connection the query field runs against.
+    pub fn tab_mut(&mut self) -> &mut SqlTab {
+        &mut self.tabs[self.current]
+    }
+
+    /// Opens an empty tab next to the current one, on the same connection.
+    pub fn new_tab(&mut self) {
+        let tab = SqlTab {
+            active_connection: self.tab().active_connection.clone(),
+            ..SqlTab::default()
+        };
+        self.tab_mut().query_input.close_suggestions();
+        self.current += 1;
+        self.tabs.insert(self.current, tab);
+    }
+
+    /// Goes to the next or previous tab, around the ends.
+    pub fn cycle_tab(&mut self, forward: bool) {
+        self.tab_mut().query_input.close_suggestions();
+        let count = self.tabs.len();
+        let step = if forward { 1 } else { count - 1 };
+        self.current = (self.current + step) % count;
+    }
+
+    /// Closes a tab, abandoning its query if one is on the wire: the worker
+    /// thread finishes on its own and its result is discarded.
+    pub fn close_tab(&mut self, index: usize) {
+        let removed = self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            self.tabs.push(SqlTab {
+                active_connection: removed.active_connection,
+                ..SqlTab::default()
+            });
+        }
+        if index < self.current || self.current == self.tabs.len() {
+            self.current -= 1;
+        }
+    }
+
+    pub fn tab_of(&self, query: &Path) -> Option<usize> {
+        let mut tabs = self.tabs.iter();
+        tabs.position(|tab| tab.loaded_query.as_deref() == Some(query))
+    }
+
+    /// Puts a saved query in the current tab if it is blank, or else in a
+    /// new one.
+    pub fn load_in_tab(&mut self, path: PathBuf, contents: String) {
+        if !self.tab().is_blank() {
+            self.new_tab();
+        }
+        let mut tab = SqlTab {
+            loaded_query: Some(path),
+            loaded_query_snapshot: contents.clone(),
+            ..SqlTab::default()
+        };
+        tab.query_input.set(contents);
+        *self.tab_mut() = tab;
+    }
+
+    /// Rereads the files of the tabs without unsaved changes: they may have
+    /// been edited outside while the studio was closed, and running the old
+    /// text would write it back.
+    pub fn reload_unchanged_tabs(&mut self) {
+        for tab in &mut self.tabs {
+            let Some(path) = tab.loaded_query.as_ref() else {
+                continue;
+            };
+            if tab.query_input.text() != tab.loaded_query_snapshot {
+                continue;
+            }
+            match read_query(path) {
+                Ok(contents) if contents != tab.loaded_query_snapshot => {
+                    tab.loaded_query_snapshot = contents.clone();
+                    tab.query_input.set(contents);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Points every tab at a connection folder's new place.
+    pub fn connection_moved(&mut self, from: &Path, to: &Path) {
+        for tab in &mut self.tabs {
+            for path in [&mut tab.active_connection, &mut tab.loaded_query] {
+                let rest = path.as_ref().and_then(|p| p.strip_prefix(from).ok());
+                if let Some(rest) = rest.map(Path::to_path_buf) {
+                    // Joining an empty path would add a trailing slash.
+                    *path = Some(if rest.as_os_str().is_empty() {
+                        to.to_path_buf()
+                    } else {
+                        to.join(rest)
+                    });
+                }
+            }
+        }
+    }
+
+    /// Detaches every tab from a deleted connection. Their text stays.
+    pub fn connection_deleted(&mut self, dir: &Path) {
+        for tab in &mut self.tabs {
+            for path in [&mut tab.active_connection, &mut tab.loaded_query] {
+                if path.as_ref().is_some_and(|p| p.starts_with(dir)) {
+                    *path = None;
+                }
+            }
+        }
+    }
+
+    /// The connection the current tab runs against.
     pub fn active_index(&self) -> Option<usize> {
-        let active = self.active_connection.as_ref()?;
+        let active = self.tab().active_connection.as_ref()?;
         self.connections.iter().position(|c| &c.path == active)
     }
 
     /// Refreshes what the query field suggests from the tables loaded for
     /// the active connection.
     pub fn suggest(&mut self, forced: bool) {
-        let connection = self.active_index().map(|index| &self.connections[index]);
+        let index = self.active_index();
+        let input = &mut self.tabs[self.current].query_input;
+        let connection = index.map(|index| &self.connections[index]);
         match connection.and_then(|c| Some((c.engine, c.tables.as_ref()?))) {
-            Some((engine, tables)) => self.query_input.suggest(engine, tables, forced),
-            None => self.query_input.close_suggestions(),
+            Some((engine, tables)) => input.suggest(engine, tables, forced),
+            None => input.close_suggestions(),
         }
     }
 
@@ -417,14 +575,24 @@ impl SqlStudio {
             return;
         };
         self.connections[index].expanded = true;
-        self.active_connection = Some(self.connections[index].path.clone());
+        self.tab_mut().active_connection = Some(path.to_path_buf());
         if let Some(cursor) = self.row_index(SqlRow::Connection(index)) {
             self.cursor = cursor;
         }
     }
 
-    /// Selects the query at `path`: expands its parent connection, makes
-    /// that connection active and moves the cursor onto the query's row.
+    /// Makes the current tab run against the connection that owns `query`.
+    pub fn use_connection_of(&mut self, query: &Path) {
+        let mut connections = self.connections.iter();
+        let owner = connections.find(|c| c.queries.iter().any(|q| q.path == query));
+        if let Some(path) = owner.map(|connection| connection.path.clone()) {
+            self.tab_mut().active_connection = Some(path);
+        }
+    }
+
+    /// Selects the query at `path` in the tree: expands its parent
+    /// connection and moves the cursor onto the query's row. The current tab
+    /// may be on another connection, and stays there.
     pub fn focus_query(&mut self, path: &Path) {
         let Some((ci, qi)) = self
             .connections
@@ -441,7 +609,6 @@ impl SqlStudio {
             return;
         };
         self.connections[ci].expanded = true;
-        self.active_connection = Some(self.connections[ci].path.clone());
         if let Some(cursor) = self.row_index(SqlRow::Query(ci, qi)) {
             self.cursor = cursor;
         }
@@ -1418,5 +1585,88 @@ mod tests {
             .environments
             .iter()
             .any(|entry| entry.name == duplicated_name));
+    }
+
+    fn studio_with(texts: &[&str]) -> SqlStudio {
+        let mut studio = SqlStudio::default();
+        for (index, text) in texts.iter().enumerate() {
+            if index > 0 {
+                studio.new_tab();
+            }
+            studio.tab_mut().query_input.set(text.to_string());
+        }
+        studio
+    }
+
+    #[test]
+    fn closing_the_studio_keeps_the_tabs() {
+        let mut studio = studio_with(&["SELECT 1", "SELECT 2"]);
+        studio.active = true;
+        studio.close();
+        assert!(!studio.active);
+        assert_eq!(studio.tabs.len(), 2);
+        assert_eq!(studio.tab().query_input.text(), "SELECT 2");
+        assert!(studio.tab().is_dirty());
+    }
+
+    #[test]
+    fn tabs_cycle_around_and_one_is_always_left() {
+        let mut studio = studio_with(&["a", "b", "c"]);
+        studio.cycle_tab(true);
+        assert_eq!(studio.tab().label(), "a");
+        studio.cycle_tab(false);
+        assert_eq!(studio.tab().label(), "c");
+        studio.close_tab(0);
+        assert_eq!(studio.tab().label(), "c");
+        studio.close_tab(studio.current);
+        assert_eq!(studio.tab().label(), "b");
+        studio.close_tab(studio.current);
+        assert_eq!((studio.tabs.len(), studio.current), (1, 0));
+        assert_eq!(studio.tab().label(), "nueva");
+    }
+
+    #[test]
+    fn a_query_opens_in_a_blank_tab_or_in_a_new_one() {
+        let mut studio = SqlStudio::default();
+        studio.load_in_tab(PathBuf::from("/c/uno.sql"), String::from("SELECT 1"));
+        assert_eq!(studio.tabs.len(), 1);
+        studio.load_in_tab(PathBuf::from("/c/dos.sql"), String::from("SELECT 2"));
+        assert_eq!(studio.tabs.len(), 2);
+        assert_eq!(studio.tab().label(), "dos");
+        assert!(!studio.tab().is_dirty());
+        assert_eq!(studio.tab_of(Path::new("/c/uno.sql")), Some(0));
+    }
+
+    #[test]
+    fn tabs_follow_a_renamed_connection_and_survive_a_deleted_one() {
+        let mut studio = SqlStudio::default();
+        studio.load_in_tab(PathBuf::from("/c/uno.sql"), String::from("SELECT 1"));
+        studio.tab_mut().active_connection = Some(PathBuf::from("/c"));
+        studio.new_tab();
+        studio.connection_moved(Path::new("/c"), Path::new("/d"));
+        for tab in &studio.tabs {
+            assert_eq!(tab.active_connection.as_deref(), Some(Path::new("/d")));
+        }
+        assert_eq!(studio.tab_of(Path::new("/d/uno.sql")), Some(0));
+        studio.connection_deleted(Path::new("/d"));
+        assert!(studio.tabs.iter().all(|t| t.active_connection.is_none()));
+        assert_eq!(studio.tabs[0].query_input.text(), "SELECT 1");
+    }
+
+    #[test]
+    fn reopening_rereads_only_tabs_without_unsaved_changes() {
+        let dir = temp_dir("reload-tabs");
+        let (one, two) = (dir.join("uno.sql"), dir.join("dos.sql"));
+        let mut studio = SqlStudio::default();
+        for path in [&one, &two] {
+            fs::write(path, "viejo").unwrap();
+            studio.load_in_tab(path.clone(), String::from("viejo"));
+            fs::write(path, "nuevo").unwrap();
+        }
+        studio.tab_mut().query_input.set(String::from("editado"));
+        studio.reload_unchanged_tabs();
+        assert_eq!(studio.tabs[0].query_input.text(), "nuevo");
+        assert_eq!(studio.tabs[1].query_input.text(), "editado");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
